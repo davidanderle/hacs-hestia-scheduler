@@ -59,5 +59,77 @@
       "zone_id_exists": "A zone with this ID already exists",
       "no_zones": "No zones configured yet"
     }
+  },
+  "services": {
+    "set_thermal_parameters": {
+      "name": "Set thermal parameters",
+      "description": "Set one or both learned thermal parameters for a zone.",
+      "fields": {
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Identifier of the heating zone."
+        },
+        "base_heat_rate": {
+          "name": "Base heat rate",
+          "description": "Heat-up rate in °C/hr (0.05–5.0)."
+        },
+        "loss_factor": {
+          "name": "Loss factor",
+          "description": "Outside-temperature correction factor (0.005–0.1)."
+        }
+      }
+    },
+    "reset_thermal_parameters": {
+      "name": "Reset thermal parameters",
+      "description": "Reset base heat rate and loss factor to defaults while preserving history and preset temperatures.",
+      "fields": {
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Identifier of the heating zone."
+        }
+      }
+    },
+    "clear_heat_history": {
+      "name": "Clear heat-up history",
+      "description": "Delete all stored heat-up learning events for a zone.",
+      "fields": {
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Identifier of the heating zone."
+        }
+      }
+    },
+    "set_preset_temperature": {
+      "name": "Set stored preset temperature",
+      "description": "Set or replace a persisted preset-to-temperature mapping.",
+      "fields": {
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Identifier of the heating zone."
+        },
+        "preset": {
+          "name": "Preset",
+          "description": "Preset name to store."
+        },
+        "temperature": {
+          "name": "Temperature",
+          "description": "Stored target temperature in °C."
+        }
+      }
+    },
+    "remove_preset_temperature": {
+      "name": "Remove stored preset temperature",
+      "description": "Remove a stale persisted preset-to-temperature mapping.",
+      "fields": {
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Identifier of the heating zone."
+        },
+        "preset": {
+          "name": "Preset",
+          "description": "Preset mapping to remove."
+        }
+      }
+    }
   }
 }

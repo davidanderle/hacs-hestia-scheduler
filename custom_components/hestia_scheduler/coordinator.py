@@ -24,6 +24,7 @@ from .const import (
     ATTR_THERMAL,
     ATTR_BASE_HEAT_RATE,
     ATTR_SLOT_OVERRIDES,
+    ATTR_PREHEAT_MARKERS,
     ATTR_HOLIDAY_TARGET,
     ATTR_PRESET_TEMPERATURES,
     EVENT_ZONE_CREATED,
@@ -97,6 +98,10 @@ class HestiaSchedulerCoordinator(DataUpdateCoordinator):
         for day in WEEKDAYS:
             result[ATTR_DAYS][day] = [s.to_dict() for s in zone.days.get(day, [])]
         result[ATTR_SLOT_OVERRIDES] = zone.slot_overrides
+        result[ATTR_PREHEAT_MARKERS] = {
+            day: marker.to_dict()
+            for day, marker in zone.preheat_markers.items()
+        }
         result[ATTR_HOLIDAY_TARGET] = zone.holiday_target.to_dict()
         if self.engine:
             self.engine.thermal.update_preset_cache(zone.zone_id)

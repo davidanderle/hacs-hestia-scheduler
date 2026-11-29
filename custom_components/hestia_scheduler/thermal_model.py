@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import datetime
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import homeassistant.util.dt as dt_util
@@ -51,6 +52,16 @@ LOSS_FACTOR_MAX = 0.1
 FIT_WINDOW = 20                # most recent events used for the least-squares fit
 FIT_MIN_EVENTS = 5             # events (with outside temp) needed before fitting loss_factor
 FIT_MIN_OUTSIDE_SPREAD = 2.0   # °C std-dev of outside temp needed to identify the slope
+MAX_SHORTFALL_CORRECTION = 0.15
+
+
+@dataclass(frozen=True)
+class LearningResult:
+    """Outcome returned to callers so logging never claims a rejected sample."""
+
+    accepted: bool
+    reason: str
+    observed_rate: float | None = None
 
 
 class ThermalModel:
@@ -141,7 +152,8 @@ class ThermalModel:
         target_temp: float,
         outside_temp: float | None,
         minutes_to_reach: float,
-    ) -> None:
+        completed: bool = True,
+    ) -> LearningResult:
         """Record an observed heat-up and update the model parameters.
 
         The model is  rate = b - c * (ref_outside - outside),  with
@@ -158,17 +170,21 @@ class ThermalModel:
 
         zone = self.store.async_get_zone(zone_id)
         if zone is None:
-            return
+            return LearningResult(False, f"zone {zone_id!r} was not found")
 
         # Validate BEFORE persisting, so junk events never enter the history
         # (they would otherwise also inflate n_events and shrink alpha).
-        observed_rate = self._event_rate(start_temp, target_temp, minutes_to_reach)
+        observed_rate, rejection_reason = self._validate_event(
+            start_temp, target_temp, minutes_to_reach
+        )
         if observed_rate is None:
             _LOGGER.info(
-                "Zone %s: heat event ignored for learning (start=%s, reached=%s, %s min)",
-                zone_id, start_temp, target_temp, minutes_to_reach,
+                "Zone %s: heat event rejected: %s "
+                "(start=%s, reached=%s, %s min, completed=%s)",
+                zone_id, rejection_reason, start_temp, target_temp,
+                minutes_to_reach, completed,
             )
-            return
+            return LearningResult(False, rejection_reason)
 
         event = HeatUpEvent(
             timestamp=dt_util.utcnow().isoformat(),
@@ -176,13 +192,14 @@ class ThermalModel:
             target_temp=target_temp,
             outside_temp=outside_temp,
             minutes_to_reach=minutes_to_reach,
+            completed=completed,
         )
         self.store.async_append_heat_event(zone_id, event)
 
         # Re-read zone after append (store creates a new object)
         zone = self.store.async_get_zone(zone_id)
         if zone is None:
-            return
+            return LearningResult(False, "zone disappeared while saving the event")
         params = zone.thermal
 
         # Adaptive alpha: weight early observations more heavily so the model
@@ -227,6 +244,73 @@ class ThermalModel:
             zone_id, method, params.base_heat_rate, new_rate, params.loss_factor,
             new_loss, observed_rate, alpha, n_events,
         )
+        return LearningResult(True, f"accepted using {method}", observed_rate)
+
+    def apply_shortfall_correction(
+        self,
+        zone_id: str,
+        shortfall: float,
+        planned_rise: float,
+    ) -> tuple[float, float, float] | None:
+        """Reduce base heat rate after a missed target.
+
+        The reduction is proportional to the fraction of the planned rise that
+        is still missing, with a hard 15% cap per target-slot event.  This path
+        deliberately does not use ``MIN_LEARN_DELTA``: even a small/quantised
+        cycle must make the next evening start earlier when the target was
+        missed.
+
+        Returns ``(old_rate, new_rate, correction_fraction)`` or ``None`` when
+        the zone or inputs are invalid.
+        """
+        zone = self.store.async_get_zone(zone_id)
+        if zone is None:
+            return None
+        try:
+            missing = float(shortfall)
+            expected = float(planned_rise)
+        except (TypeError, ValueError):
+            return None
+        if missing <= 0 or expected <= 0:
+            return None
+        correction = min(MAX_SHORTFALL_CORRECTION, missing / expected)
+        old_rate = zone.thermal.base_heat_rate
+        new_rate = max(0.05, old_rate * (1.0 - correction))
+        self.store.async_update_thermal_params(
+            zone_id, replace(zone.thermal, base_heat_rate=new_rate)
+        )
+        return old_rate, new_rate, correction
+
+    @classmethod
+    def _validate_event(
+        cls,
+        start_temp: float | None,
+        reached_temp: float | None,
+        minutes_to_reach: float | None,
+    ) -> tuple[float | None, str]:
+        """Validate a normal learning sample and return a precise reason."""
+        try:
+            delta = float(reached_temp) - float(start_temp)
+            minutes = float(minutes_to_reach)
+        except (TypeError, ValueError):
+            return None, "temperatures and elapsed minutes must be numeric"
+        if delta < MIN_LEARN_DELTA:
+            return None, (
+                f"temperature rise {delta:.3f}°C is below the "
+                f"{MIN_LEARN_DELTA:.1f}°C minimum"
+            )
+        if minutes < MIN_LEARN_MINUTES:
+            return None, (
+                f"elapsed time {minutes:.2f} min is below the "
+                f"{MIN_LEARN_MINUTES:.1f} min minimum"
+            )
+        rate = delta / minutes * 60.0
+        if not MIN_OBSERVED_RATE <= rate <= MAX_OBSERVED_RATE:
+            return None, (
+                f"observed rate {rate:.3f}°C/hr is outside "
+                f"{MIN_OBSERVED_RATE:.2f}–{MAX_OBSERVED_RATE:.1f}°C/hr"
+            )
+        return rate, "accepted"
 
     @staticmethod
     def _event_rate(
@@ -236,16 +320,9 @@ class ThermalModel:
     ) -> float | None:
         """Return the observed heat-up rate (°C/hr), or None if the event is
         unusable for learning (too small a rise, too short, or implausible)."""
-        try:
-            delta = float(reached_temp) - float(start_temp)
-            minutes = float(minutes_to_reach)
-        except (TypeError, ValueError):
-            return None
-        if delta < MIN_LEARN_DELTA or minutes < MIN_LEARN_MINUTES:
-            return None
-        rate = delta / minutes * 60.0
-        if not MIN_OBSERVED_RATE <= rate <= MAX_OBSERVED_RATE:
-            return None
+        rate, _reason = ThermalModel._validate_event(
+            start_temp, reached_temp, minutes_to_reach
+        )
         return rate
 
     def _fit_history(
@@ -365,6 +442,19 @@ class ThermalModel:
     def resolve_preset_temp(self, zone_id: str, preset: str) -> float | None:
         """Return the target temperature for a preset, or None if unknown."""
         return self._preset_temp_cache.get((zone_id, preset))
+
+    def set_preset_temperature(
+        self, zone_id: str, preset: str, temperature: float
+    ) -> None:
+        """Persist and immediately activate a user-supplied preset mapping."""
+        self.store.async_set_preset_temperature(zone_id, preset, temperature)
+        self._preset_temp_cache[(zone_id, preset)] = float(temperature)
+
+    def remove_preset_temperature(self, zone_id: str, preset: str) -> bool:
+        """Remove a persisted mapping and its runtime cache entry."""
+        removed = self.store.async_remove_preset_temperature(zone_id, preset)
+        self._preset_temp_cache.pop((zone_id, preset), None)
+        return removed
 
     def get_preset_cache(self, zone_id: str) -> dict[str, float]:
         """Return all known preset→temp mappings for a zone."""

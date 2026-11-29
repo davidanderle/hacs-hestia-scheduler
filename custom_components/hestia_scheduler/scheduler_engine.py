@@ -204,6 +204,9 @@ class ZoneTimer:
         self._preheat_start_time: datetime | None = None
         self._preheat_outside_temp: float | None = None
         self._preheat_target_temp: float | None = None
+        self._preheat_target_slot_dt: datetime | None = None
+        self._preheat_target_slot_time: str | None = None
+        self._preheat_marker_day: str | None = None
 
         # Exposed state for sensor entities
         self.active_slot: "ScheduleSlot | None" = None
@@ -508,6 +511,16 @@ class ZoneTimer:
         self._preheat_start_time = dt_util.utcnow()
         self._preheat_outside_temp = outside_temp
         self._preheat_target_temp = target_temp
+        self._preheat_target_slot_dt = next_dt
+        self._preheat_target_slot_time = next_slot.time
+        self._preheat_marker_day = PYTHON_WEEKDAY_MAP[
+            dt_util.as_local(next_dt).weekday()
+        ]
+
+        self._write_preheat_marker(
+            reached_temp=current_temp,
+            completed=False,
+        )
 
         zone = self.store.async_get_zone(self.zone_id)
         if zone is None:
@@ -644,42 +657,56 @@ class ZoneTimer:
             self._preempt_task.cancel()
             self._preempt_task = None
 
-        # Record heat-up event for learning.
-        # _check_target_reached is the preferred recording path (fires as soon
-        # as the room is within tolerance of the target, capturing only the
-        # active heating phase).  This fallback handles the case where the
-        # target was never reached — uses the actual achieved delta so we
-        # don't conflate plateau/idle time with heating time.
-        if self._preheat_start_time is not None and self._preheat_target_temp is not None:
-            now = dt_util.utcnow()
-            minutes = (now - self._preheat_start_time).total_seconds() / 60.0
+        # A missed target keeps learning after the target slot begins.  The
+        # cycle ends only when the target is reached, the following schedule
+        # change arrives, or the climate entity is switched off.
+        target_transition = (
+            self._preheat_target_slot_dt is not None
+            and slot_dt == self._preheat_target_slot_dt
+        )
+        if target_transition and self._preheat_start_time is not None:
             current = self.thermal.get_current_temp(self.zone_id)
-            if current is not None and self._preheat_start_temp is not None:
-                actual_delta = current - self._preheat_start_temp
-                if actual_delta >= 0.1:
-                    self.thermal.record_heat_event(
-                        zone_id=self.zone_id,
-                        start_temp=self._preheat_start_temp,
-                        target_temp=current,
-                        outside_temp=self._preheat_outside_temp,
-                        minutes_to_reach=minutes,
+            target = self._preheat_target_temp
+            if current is not None and target is not None:
+                shortfall = target - current
+                if shortfall > PREHEAT_TARGET_TOLERANCE:
+                    start = self._preheat_start_temp
+                    planned_rise = max(
+                        target - start if start is not None else shortfall,
+                        shortfall,
                     )
-                    _LOGGER.info(
-                        "Zone %s: transition fallback recorded heat event "
-                        "(start=%.1f, reached=%.1f, target=%.1f, %d min)",
-                        self.zone_id, self._preheat_start_temp,
-                        current, self._preheat_target_temp, int(minutes),
+                    correction = self.thermal.apply_shortfall_correction(
+                        self.zone_id, shortfall, planned_rise
                     )
+                    self._write_preheat_marker(current, completed=False)
+                    if correction is not None:
+                        old_rate, new_rate, fraction = correction
+                        _LOGGER.info(
+                            "Zone %s: target slot started %.2f°C short; "
+                            "base heat rate %.3f→%.3f°C/hr (-%.1f%%); "
+                            "continuing learning until target or next slot",
+                            self.zone_id, shortfall, old_rate, new_rate,
+                            fraction * 100.0,
+                        )
                 else:
-                    _LOGGER.debug(
-                        "Zone %s: skipping heat event — negligible delta "
-                        "(start=%.1f, current=%.1f, %.1f min elapsed)",
-                        self.zone_id, self._preheat_start_temp,
-                        current, minutes,
+                    self._record_preheat_sample(
+                        completed=True, context="at target-slot start"
                     )
-            self._preheat_start_time = None
-            self._preheat_target_temp = None
-        self.preheating = False
+                    self._reset_preheat_state()
+            # Missing temperature data cannot produce a useful sample, but it
+            # remains tracked so a subsequent climate update can complete it.
+        elif (
+            self._preheat_start_time is not None
+            and self._preheat_target_slot_dt is not None
+            and slot_dt > self._preheat_target_slot_dt
+        ):
+            self._record_preheat_sample(
+                completed=False, context="at the next schedule change"
+            )
+            self._reset_preheat_state()
+        elif target_transition:
+            # The target was reached and learned before the slot began.
+            self._reset_preheat_state()
 
         # Apply the slot action
         await self._async_apply_slot(slot, is_recovery=False)
@@ -858,11 +885,87 @@ class ZoneTimer:
         self._preheat_start_temp = None
         self._preheat_outside_temp = None
         self._preheat_target_temp = None
+        self._preheat_target_slot_dt = None
+        self._preheat_target_slot_time = None
+        self._preheat_marker_day = None
         self.preheating = False
+
+    def _clear_preheat_sample(self) -> None:
+        """Clear the learning sample but retain the target-slot boundary."""
+        self._preheat_start_time = None
+        self._preheat_start_temp = None
+        self._preheat_outside_temp = None
+        self._preheat_target_temp = None
+
+    def _write_preheat_marker(
+        self, reached_temp: float | None, completed: bool
+    ) -> None:
+        """Persist the current cycle's card marker for its target weekday."""
+        if (
+            self._preheat_marker_day is None
+            or self._preheat_start_time is None
+            or self._preheat_target_slot_time is None
+        ):
+            return
+        from .store import PreHeatMarker
+
+        self.store.async_set_preheat_marker(
+            self.zone_id,
+            self._preheat_marker_day,
+            PreHeatMarker(
+                start_time=self._preheat_start_time.isoformat(),
+                target_slot_time=self._preheat_target_slot_time,
+                start_temp=self._preheat_start_temp,
+                reached_temp=reached_temp,
+                completed=completed,
+            ),
+        )
+        async_dispatcher_send(self.hass, EVENT_PREHEAT_UPDATE, self.zone_id)
+
+    def _record_preheat_sample(self, *, completed: bool, context: str) -> None:
+        """Record one sample and log truthfully whether the model accepted it."""
+        if self._preheat_start_time is None or self._preheat_start_temp is None:
+            return
+        current = self.thermal.get_current_temp(self.zone_id)
+        if current is None:
+            _LOGGER.info(
+                "Zone %s: heat event rejected %s: current temperature unavailable",
+                self.zone_id, context,
+            )
+            self._write_preheat_marker(None, completed=False)
+            return
+        now = dt_util.utcnow()
+        minutes = (now - self._preheat_start_time).total_seconds() / 60.0
+        result = self.thermal.record_heat_event(
+            zone_id=self.zone_id,
+            start_temp=self._preheat_start_temp,
+            target_temp=current,
+            outside_temp=self._preheat_outside_temp,
+            minutes_to_reach=minutes,
+            completed=completed,
+        )
+        self._write_preheat_marker(current, completed=completed)
+        if result.accepted:
+            _LOGGER.info(
+                "Zone %s: heat event recorded %s "
+                "(start=%.1f°C, reached=%.1f°C, %.1f min, completed=%s; %s)",
+                self.zone_id, context, self._preheat_start_temp, current,
+                minutes, completed, result.reason,
+            )
+        else:
+            _LOGGER.info(
+                "Zone %s: heat event rejected %s: %s "
+                "(start=%.1f°C, reached=%.1f°C, %.1f min, completed=%s)",
+                self.zone_id, context, result.reason,
+                self._preheat_start_temp, current, minutes, completed,
+            )
 
     async def _async_revert_preheat(self) -> None:
         """Undo a running pre-heat: restore the active slot, discard learning data."""
         self._cancel_preheat_timer()
+        self._write_preheat_marker(
+            self.thermal.get_current_temp(self.zone_id), completed=False
+        )
         self._reset_preheat_state()
         zone = self.store.async_get_zone(self.zone_id)
         if zone is not None and self.active_slot is not None:
@@ -893,11 +996,10 @@ class ZoneTimer:
             self.zone_id,
         )
         self._cancel_preheat_timer()
-        self._preheat_start_time = None
-        self._preheat_start_temp = None
-        self._preheat_outside_temp = None
-        self._preheat_target_temp = None
-        self.preheating = False
+        self._write_preheat_marker(
+            self.thermal.get_current_temp(self.zone_id), completed=False
+        )
+        self._reset_preheat_state()
         async_dispatcher_send(self.hass, EVENT_PREHEAT_UPDATE, self.zone_id)
 
     def _calc_lead_minutes(
@@ -1022,27 +1124,26 @@ class ZoneTimer:
         if current < threshold:
             return
 
-        actual_delta = current - self._preheat_start_temp
-        if actual_delta < 0.1:
-            return
-
         now = dt_util.utcnow()
         minutes = (now - self._preheat_start_time).total_seconds() / 60.0
-        self.thermal.record_heat_event(
-            zone_id=self.zone_id,
-            start_temp=self._preheat_start_temp,
-            target_temp=current,
-            outside_temp=self._preheat_outside_temp,
-            minutes_to_reach=minutes,
+        target = self._preheat_target_temp
+        self._record_preheat_sample(
+            completed=True, context="when the target tolerance was reached"
         )
+        target_slot_dt = self._preheat_target_slot_dt
+        if target_slot_dt is not None and now >= target_slot_dt:
+            self._reset_preheat_state()
+        else:
+            # Keep the early-applied target active until its slot begins, but
+            # do not record the same learning sample twice.
+            self._clear_preheat_sample()
         _LOGGER.info(
-            "Zone %s: target ~%.1f°C reached during pre-heat in %d min "
-            "(start=%.1f°C, current=%.1f°C, tolerance=%.1f°C), event recorded",
-            self.zone_id, self._preheat_target_temp, int(minutes),
-            self._preheat_start_temp, current, PREHEAT_TARGET_TOLERANCE,
+            "Zone %s: target ~%.1f°C reached in %d min "
+            "(current=%.1f°C, tolerance=%.1f°C)",
+            self.zone_id, target, int(minutes), current,
+            PREHEAT_TARGET_TOLERANCE,
         )
-        self._preheat_start_time = None
-        self._preheat_target_temp = None
+        async_dispatcher_send(self.hass, EVENT_PREHEAT_UPDATE, self.zone_id)
 
     def _cancel_temp_tracking(self) -> None:
         if self._temp_track_cancel:

@@ -691,13 +691,11 @@ class HestiaScheduleCard extends HTMLElement {
     return fallback;
   }
 
-  _buildPreheatGradient(zone, day, startTimeStr, nextSlotTime, isLive, storageKey) {
+  _buildPreheatGradient(zone, day, startTimeStr, nextSlotTime, isLive) {
     let startMins;
     try {
       const d = new Date(startTimeStr);
-      // last_preheat_* survives until the next pre-heat; a pre-heat from an
-      // earlier day must not be drawn on (or saved for) today's row.
-      if (isNaN(d.getTime()) || d.toDateString() !== new Date().toDateString()) return null;
+      if (isNaN(d.getTime())) return null;
       startMins = d.getHours() * 60 + d.getMinutes();
     } catch {}
     if (startMins === undefined) return null;
@@ -731,55 +729,17 @@ class HestiaScheduleCard extends HTMLElement {
       startMinutes: startMins, nextSlotMinutes: nextSlotMins,
       currentSlotColor: fromColor, nextSlotColor: toColor,
     };
-    if (storageKey) {
-      try { localStorage.setItem(storageKey, JSON.stringify({
-        startMinutes: startMins, nextSlotMinutes: nextSlotMins,
-        currentSlotColor: info.currentSlotColor, nextSlotColor: info.nextSlotColor,
-        savedAt: new Date().toISOString().slice(0, 10),
-      })); } catch {}
-    }
     return info;
   }
 
   _buildPreheatInfo(zone, day) {
-    const storageKey = `hestia_ph_${zone.zone_id}_${day}`;
-    const today = todayWeekday();
-
-    if (day === today) {
-      const s = this._findPreheatState(zone.zone_id);
-      if (s) {
-        if (s.attributes.preheating === true) {
-          const nextSlotTime = s.attributes.next_slot_time;
-          const startTime = s.attributes.preheat_started_at;
-          if (nextSlotTime && startTime) {
-            return this._buildPreheatGradient(zone, day, startTime, nextSlotTime, true, storageKey);
-          }
-        }
-
-        const lastStart = s.attributes.last_preheat_started_at;
-        const lastSlotTime = s.attributes.last_preheat_next_slot_time;
-        if (lastStart && lastSlotTime) {
-          const grad = this._buildPreheatGradient(zone, day, lastStart, lastSlotTime, false, storageKey);
-          if (grad) return grad;
-        }
-      }
-    }
-
-    try {
-      const saved = localStorage.getItem(storageKey);
-      if (saved) {
-        const d = JSON.parse(saved);
-        if (d.savedAt) {
-          const age = (Date.now() - new Date(d.savedAt).getTime()) / 86400000;
-          if (age > 7) { localStorage.removeItem(storageKey); return null; }
-        } else {
-          localStorage.removeItem(storageKey); return null;
-        }
-        return { active: true, isLive: false, startMinutes: d.startMinutes, nextSlotMinutes: d.nextSlotMinutes,
-          currentSlotColor: d.currentSlotColor, nextSlotColor: d.nextSlotColor };
-      }
-    } catch {}
-    return null;
+    const marker = zone.preheat_markers?.[day];
+    if (!marker?.start_time || !marker?.target_slot_time) return null;
+    const state = day === todayWeekday() ? this._findPreheatState(zone.zone_id) : null;
+    const isLive = state?.attributes?.preheating === true && marker.completed !== true;
+    return this._buildPreheatGradient(
+      zone, day, marker.start_time, marker.target_slot_time, isLive
+    );
   }
 
   _bindEvents() {
@@ -881,7 +841,6 @@ class HestiaScheduleCard extends HTMLElement {
       const { zone_id, days, slots } = e.detail;
       for (const day of days) {
         try {
-          localStorage.removeItem(`hestia_ph_${zone_id}_${day}`);
           await this._ws("update_schedule", {zone_id, day, slots});
         } catch {}
       }

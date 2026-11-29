@@ -373,17 +373,22 @@ class HestiaPreHeatSensor(SensorEntity):
             attrs["preheat_started_at"] = started_at_local
             attrs["preheat_target_temp"] = timer._preheat_target_temp
             attrs["preheat_start_room_temp"] = timer._preheat_start_temp
-            if next_slot is not None:
-                self._last_preheat_started_at = started_at_local
-                self._last_preheat_next_slot_time = next_slot.time
-                self._last_preheat_start_room_temp = timer._preheat_start_temp
-                self._last_preheat_target_temp = timer._preheat_target_temp
 
-        if self._last_preheat_started_at is not None:
-            attrs["last_preheat_started_at"] = self._last_preheat_started_at
-            attrs["last_preheat_next_slot_time"] = self._last_preheat_next_slot_time
-            attrs["last_preheat_start_room_temp"] = self._last_preheat_start_room_temp
-            attrs["last_preheat_target_temp"] = self._last_preheat_target_temp
+        # These are authoritative persisted markers, not browser/entity
+        # runtime memory.  Every dashboard therefore sees the same bands after
+        # a refresh or Home Assistant restart.
+        markers = {
+            day: marker.to_dict()
+            for day, marker in zone.preheat_markers.items()
+        }
+        attrs["preheat_markers"] = markers
+        if markers:
+            latest = max(markers.values(), key=lambda marker: marker["start_time"])
+            attrs["last_preheat_started_at"] = latest["start_time"]
+            attrs["last_preheat_next_slot_time"] = latest["target_slot_time"]
+            attrs["last_preheat_start_room_temp"] = latest["start_temp"]
+            attrs["last_preheat_reached_room_temp"] = latest["reached_temp"]
+            attrs["last_preheat_completed"] = latest["completed"]
 
         attrs["preset_temp_cache"] = thermal.get_preset_cache(self._zone_id)
 

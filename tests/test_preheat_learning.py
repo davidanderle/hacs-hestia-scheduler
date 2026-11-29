@@ -1,0 +1,311 @@
+"""Unit tests for continued pre-heat learning and persisted markers.
+
+The repository's small unit suite intentionally avoids installing all of Home
+Assistant.  These tests load the integration modules with narrow HA API stubs
+and exercise the real store, thermal model and ZoneTimer methods.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
+import importlib.util
+from pathlib import Path
+import sys
+import types
+
+import pytest
+
+
+COMPONENT = (
+    Path(__file__).parents[1] / "custom_components" / "hestia_scheduler"
+)
+
+
+def _install_ha_stubs() -> types.ModuleType:
+    homeassistant = types.ModuleType("homeassistant")
+    util = types.ModuleType("homeassistant.util")
+    dt = types.ModuleType("homeassistant.util.dt")
+    dt.utcnow = lambda: datetime.now(timezone.utc)
+    dt.as_utc = lambda value: value.astimezone(timezone.utc)
+    dt.as_local = lambda value: value
+    dt.parse_datetime = datetime.fromisoformat
+    util.dt = dt
+
+    core = types.ModuleType("homeassistant.core")
+    core.HomeAssistant = object
+    core.callback = lambda func: func
+
+    helpers = types.ModuleType("homeassistant.helpers")
+    storage = types.ModuleType("homeassistant.helpers.storage")
+
+    class Store:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def async_delay_save(self, *_args, **_kwargs):
+            pass
+
+    storage.Store = Store
+    event = types.ModuleType("homeassistant.helpers.event")
+    event.async_track_point_in_time = lambda *_a, **_k: (lambda: None)
+    event.async_track_state_change_event = lambda *_a, **_k: (lambda: None)
+    dispatcher = types.ModuleType("homeassistant.helpers.dispatcher")
+    dispatcher.async_dispatcher_send = lambda *_a, **_k: None
+
+    components = types.ModuleType("homeassistant.components")
+    climate = types.ModuleType("homeassistant.components.climate")
+    climate.SERVICE_SET_PRESET_MODE = "set_preset_mode"
+    climate.SERVICE_SET_TEMPERATURE = "set_temperature"
+    climate.ATTR_PRESET_MODE = "preset_mode"
+    ha_const = types.ModuleType("homeassistant.const")
+    ha_const.ATTR_TEMPERATURE = "temperature"
+
+    modules = {
+        "homeassistant": homeassistant,
+        "homeassistant.util": util,
+        "homeassistant.util.dt": dt,
+        "homeassistant.core": core,
+        "homeassistant.helpers": helpers,
+        "homeassistant.helpers.storage": storage,
+        "homeassistant.helpers.event": event,
+        "homeassistant.helpers.dispatcher": dispatcher,
+        "homeassistant.components": components,
+        "homeassistant.components.climate": climate,
+        "homeassistant.const": ha_const,
+    }
+    sys.modules.update(modules)
+    return dt
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def modules():
+    dt = _install_ha_stubs()
+    package_name = "hestia_test_component"
+    package = types.ModuleType(package_name)
+    package.__path__ = [str(COMPONENT)]
+    sys.modules[package_name] = package
+    loaded = {"dt": dt}
+    for leaf in ("const", "holiday", "store", "thermal_model", "scheduler_engine"):
+        loaded[leaf] = _load(
+            f"{package_name}.{leaf}", COMPONENT / f"{leaf}.py"
+        )
+    return loaded
+
+
+class FakeState:
+    def __init__(self, state="heat", **attributes):
+        self.state = state
+        self.attributes = attributes
+
+
+class FakeStates:
+    def __init__(self):
+        self.values = {}
+
+    def get(self, entity_id):
+        return self.values.get(entity_id)
+
+
+class FakeServices:
+    async def async_call(self, *_args, **_kwargs):
+        return None
+
+
+class FakeHass:
+    def __init__(self):
+        self.states = FakeStates()
+        self.services = FakeServices()
+
+    def async_create_task(self, coroutine):
+        return asyncio.create_task(coroutine)
+
+
+def make_store(store_module, *, base_rate=1.0):
+    zone = store_module.ZoneConfig(
+        zone_id="bedroom",
+        name="Bedroom",
+        climate_entity="climate.bedroom",
+        thermal=store_module.ZoneThermalParams(
+            base_heat_rate=base_rate,
+            loss_factor=0.03,
+            ref_outside_temp=10.0,
+        ),
+    )
+    store = object.__new__(store_module.ScheduleStorage)
+    store.zones = OrderedDict([(zone.zone_id, zone)])
+    store.async_schedule_save = lambda: None
+    return store
+
+
+def make_timer(modules, now, *, start=18.0, target=20.0, current=19.0):
+    store_module = modules["store"]
+    thermal_module = modules["thermal_model"]
+    scheduler = modules["scheduler_engine"]
+    hass = FakeHass()
+    hass.states.values["climate.bedroom"] = FakeState(
+        current_temperature=current, temperature=target
+    )
+    store = make_store(store_module)
+    thermal = thermal_module.ThermalModel(hass, store)
+    timer = scheduler.ZoneTimer(hass, "bedroom", store, thermal, object())
+    target_dt = now
+    timer.preheating = True
+    timer._preheat_start_time = target_dt - timedelta(hours=2)
+    timer._preheat_start_temp = start
+    timer._preheat_outside_temp = 10.0
+    timer._preheat_target_temp = target
+    timer._preheat_target_slot_dt = target_dt
+    timer._preheat_target_slot_time = "17:00"
+    timer._preheat_marker_day = "mon"
+    timer.active_slot = store_module.ScheduleSlot("12:00", temperature=start)
+    timer._write_preheat_marker(start, completed=False)
+
+    async def no_op(*_args, **_kwargs):
+        return None
+
+    timer._async_apply_slot = no_op
+    timer._async_schedule_next = no_op
+    return hass, store, thermal, timer
+
+
+def set_now(modules, value):
+    modules["dt"].utcnow = lambda: value
+
+
+def test_missed_target_continues_past_slot_then_completes(modules):
+    target_dt = datetime(2026, 11, 23, 17, 0, tzinfo=timezone.utc)
+    set_now(modules, target_dt)
+    hass, store, _thermal, timer = make_timer(modules, target_dt)
+    target_slot = modules["store"].ScheduleSlot("17:00", temperature=20.0)
+
+    asyncio.run(timer._async_on_transition(target_slot, target_dt))
+
+    assert timer.preheating is True
+    assert timer._preheat_start_time is not None
+    assert store.async_get_zone("bedroom").thermal.base_heat_rate == pytest.approx(0.85)
+
+    reached_at = target_dt + timedelta(minutes=30)
+    set_now(modules, reached_at)
+    hass.states.values["climate.bedroom"].attributes["current_temperature"] = 19.8
+    timer._check_target_reached()
+
+    zone = store.async_get_zone("bedroom")
+    assert timer.preheating is False
+    assert len(zone.thermal.history) == 1
+    assert zone.thermal.history[0].completed is True
+    assert zone.preheat_markers["mon"].completed is True
+    assert zone.preheat_markers["mon"].reached_temp == pytest.approx(19.8)
+
+
+def test_incomplete_cycle_stops_and_records_actual_rise_at_next_slot(modules):
+    target_dt = datetime(2026, 11, 23, 17, 0, tzinfo=timezone.utc)
+    next_dt = datetime(2026, 11, 23, 21, 30, tzinfo=timezone.utc)
+    set_now(modules, next_dt)
+    hass, store, _thermal, timer = make_timer(
+        modules, target_dt, start=18.0, target=20.0, current=19.2
+    )
+    sleep_slot = modules["store"].ScheduleSlot("21:30", temperature=16.0)
+
+    asyncio.run(timer._async_on_transition(sleep_slot, next_dt))
+
+    zone = store.async_get_zone("bedroom")
+    assert timer.preheating is False
+    assert len(zone.thermal.history) == 1
+    event = zone.thermal.history[0]
+    assert event.target_temp == pytest.approx(19.2)
+    assert event.minutes_to_reach == pytest.approx(390.0)
+    assert event.completed is False
+    assert zone.preheat_markers["mon"].completed is False
+    assert zone.preheat_markers["mon"].reached_temp == pytest.approx(19.2)
+
+
+def test_shortfall_correction_is_capped_and_bypasses_minimum_delta(modules):
+    store = make_store(modules["store"], base_rate=1.0)
+    thermal = modules["thermal_model"].ThermalModel(FakeHass(), store)
+
+    result = thermal.apply_shortfall_correction(
+        "bedroom", shortfall=1.5, planned_rise=2.0
+    )
+    assert result == pytest.approx((1.0, 0.85, 0.15))
+
+    rejected = thermal.record_heat_event(
+        "bedroom", 19.2, 19.6, 10.0, 120.0, completed=False
+    )
+    assert rejected.accepted is False
+    assert "below the 0.5°C minimum" in rejected.reason
+    assert store.async_get_zone("bedroom").thermal.history == []
+    # The independent shortfall path still changed the model.
+    assert store.async_get_zone("bedroom").thermal.base_heat_rate == pytest.approx(0.85)
+
+
+def test_replayed_missed_evenings_grow_lead_until_target_is_on_time(modules):
+    store = make_store(modules["store"], base_rate=1.2)
+    thermal = modules["thermal_model"].ThermalModel(FakeHass(), store)
+    true_rate = 0.5
+    start, target = 18.0, 20.0
+    leads = []
+
+    for _evening in range(10):
+        lead = thermal.estimate_lead_minutes(
+            "bedroom", start, target, outside_temp=10.0
+        )
+        leads.append(lead)
+        reached = min(target, start + true_rate * lead / 60.0)
+        shortfall = target - reached
+        if shortfall <= modules["const"].PREHEAT_TARGET_TOLERANCE:
+            break
+        thermal.apply_shortfall_correction(
+            "bedroom", shortfall=shortfall, planned_rise=target - start
+        )
+
+    assert len(leads) > 1
+    assert leads == sorted(leads)
+    assert all(b > a for a, b in zip(leads, leads[1:]))
+    assert shortfall <= modules["const"].PREHEAT_TARGET_TOLERANCE
+
+
+def test_preheat_markers_round_trip_in_zone_storage(modules):
+    store_module = modules["store"]
+    zone = make_store(store_module).async_get_zone("bedroom")
+    marker = store_module.PreHeatMarker(
+        start_time="2026-11-23T15:20:00+00:00",
+        target_slot_time="17:00",
+        start_temp=18.1,
+        reached_temp=19.8,
+        completed=True,
+    )
+    zone.preheat_markers["mon"] = marker
+
+    restored = store_module.ZoneConfig.from_dict(zone.to_dict())
+
+    assert restored.preheat_markers["mon"] == marker
+    assert restored.to_dict()["preheat_markers"]["mon"] == {
+        "start_time": "2026-11-23T15:20:00+00:00",
+        "target_slot_time": "17:00",
+        "start_temp": 18.1,
+        "reached_temp": 19.8,
+        "completed": True,
+    }
+
+
+def test_climate_off_stops_tracking_and_marks_cycle_incomplete(modules):
+    now = datetime(2026, 11, 23, 16, 0, tzinfo=timezone.utc)
+    set_now(modules, now)
+    hass, store, _thermal, timer = make_timer(modules, now + timedelta(hours=1))
+    hass.states.values["climate.bedroom"].state = "off"
+
+    timer._on_temp_state_change(None)
+
+    assert timer.preheating is False
+    marker = store.async_get_zone("bedroom").preheat_markers["mon"]
+    assert marker.completed is False

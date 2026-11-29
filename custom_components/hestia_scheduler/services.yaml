@@ -144,3 +144,93 @@ set_zone_holiday_target:
           max: 30
           step: 0.5
           unit_of_measurement: °C
+
+
+set_thermal_parameters:
+  name: Set thermal parameters
+  description: Set one or both learned thermal parameters for a zone without editing .storage.
+  fields:
+    zone_id:
+      name: Zone ID
+      description: Identifier of the heating zone.
+      required: true
+      selector:
+        text:
+    base_heat_rate:
+      name: Base heat rate
+      description: Heat-up rate at the reference outside temperature (0.05–5.0 °C/hr).
+      selector:
+        number:
+          min: 0.05
+          max: 5
+          step: 0.01
+          unit_of_measurement: °C/hr
+    loss_factor:
+      name: Loss factor
+      description: Outside-temperature correction factor (0.005–0.1).
+      selector:
+        number:
+          min: 0.005
+          max: 0.1
+          step: 0.001
+
+reset_thermal_parameters:
+  name: Reset thermal parameters
+  description: Reset base heat rate and loss factor to defaults while preserving history and preset temperatures.
+  fields:
+    zone_id:
+      name: Zone ID
+      required: true
+      selector:
+        text:
+
+clear_heat_history:
+  name: Clear heat-up history
+  description: Delete all stored heat-up learning events for a zone. Thermal parameters are not reset.
+  fields:
+    zone_id:
+      name: Zone ID
+      required: true
+      selector:
+        text:
+
+set_preset_temperature:
+  name: Set stored preset temperature
+  description: Set or replace a persisted preset-to-temperature mapping for a zone.
+  fields:
+    zone_id:
+      name: Zone ID
+      required: true
+      selector:
+        text:
+    preset:
+      name: Preset
+      required: true
+      selector:
+        select:
+          options: [home, away, eco, sleep, boost, comfort]
+    temperature:
+      name: Temperature
+      required: true
+      selector:
+        number:
+          min: 5
+          max: 30
+          step: 0.1
+          unit_of_measurement: °C
+
+remove_preset_temperature:
+  name: Remove stored preset temperature
+  description: Remove a stale persisted preset-to-temperature mapping so it can be learned again.
+  fields:
+    zone_id:
+      name: Zone ID
+      required: true
+      selector:
+        text:
+    preset:
+      name: Preset
+      required: true
+      selector:
+        select:
+          options: [home, away, eco, sleep, boost, comfort]

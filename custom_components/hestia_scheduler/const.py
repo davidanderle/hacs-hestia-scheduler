@@ -112,6 +112,11 @@ SERVICE_RENAME_ZONE = "rename_zone"
 SERVICE_SET_HOLIDAY = "set_holiday"
 SERVICE_CLEAR_HOLIDAY = "clear_holiday"
 SERVICE_SET_ZONE_HOLIDAY_TARGET = "set_zone_holiday_target"
+SERVICE_SET_THERMAL_PARAMETERS = "set_thermal_parameters"
+SERVICE_RESET_THERMAL_PARAMETERS = "reset_thermal_parameters"
+SERVICE_CLEAR_HEAT_HISTORY = "clear_heat_history"
+SERVICE_SET_PRESET_TEMPERATURE = "set_preset_temperature"
+SERVICE_REMOVE_PRESET_TEMPERATURE = "remove_preset_temperature"
 
 # -------------------------------------------------------------------
 # Attribute / data keys used in dicts across the integration
@@ -133,6 +138,7 @@ ATTR_BASE_HEAT_RATE = "base_heat_rate"
 ATTR_LOSS_FACTOR = "loss_factor"
 ATTR_REF_OUTSIDE_TEMP = "ref_outside_temp"
 ATTR_HEAT_HISTORY = "history"
+ATTR_PREHEAT_MARKERS = "preheat_markers"
 ATTR_SHUTDOWN_TIME = "shutdown_time"
 ATTR_ZONES = "zones"
 

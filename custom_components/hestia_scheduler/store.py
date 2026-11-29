@@ -41,6 +41,7 @@ from .const import (
     ATTR_LOSS_FACTOR,
     ATTR_REF_OUTSIDE_TEMP,
     ATTR_HEAT_HISTORY,
+    ATTR_PREHEAT_MARKERS,
     ATTR_PRESET_TEMPERATURES,
     ATTR_SHUTDOWN_TIME,
     ATTR_ZONES,
@@ -106,6 +107,7 @@ class HeatUpEvent:
     target_temp: float
     outside_temp: float | None
     minutes_to_reach: float
+    completed: bool = True
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -113,6 +115,38 @@ class HeatUpEvent:
     @classmethod
     def from_dict(cls, data: dict) -> "HeatUpEvent":
         return cls(**data)
+
+
+@dataclass
+class PreHeatMarker:
+    """Last pre-heat band recorded for one weekday."""
+
+    start_time: str
+    target_slot_time: str
+    start_temp: float | None
+    reached_temp: float | None
+    completed: bool = False
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "PreHeatMarker":
+        return cls(
+            start_time=str(data["start_time"]),
+            target_slot_time=str(data["target_slot_time"]),
+            start_temp=(
+                float(data["start_temp"])
+                if data.get("start_temp") is not None
+                else None
+            ),
+            reached_temp=(
+                float(data["reached_temp"])
+                if data.get("reached_temp") is not None
+                else None
+            ),
+            completed=bool(data.get("completed", False)),
+        )
 
 
 @dataclass
@@ -198,6 +232,9 @@ class ZoneConfig:
     # Tracks slots that were skipped or rolled back this week.
     # Key: "day:HH:MM", value: {"at": ISO timestamp, "restored_preset": str|None, "restored_temp": float|None}
     slot_overrides: dict[str, dict] = field(default_factory=dict)
+    # Last pre-heat marker for each target-slot weekday.  Persisting this in
+    # HA storage keeps card bands consistent across browsers and restarts.
+    preheat_markers: dict[str, PreHeatMarker] = field(default_factory=dict)
     holiday_target: ScheduleSlot = field(
         default_factory=lambda: ScheduleSlot(time="00:00", preset="away")
     )
@@ -220,6 +257,10 @@ class ZoneConfig:
             },
             ATTR_THERMAL: self.thermal.to_dict(),
             ATTR_SLOT_OVERRIDES: self.slot_overrides,
+            ATTR_PREHEAT_MARKERS: {
+                day: marker.to_dict()
+                for day, marker in self.preheat_markers.items()
+            },
             ATTR_HOLIDAY_TARGET: self.holiday_target.to_dict(),
         }
 
@@ -237,6 +278,11 @@ class ZoneConfig:
             days=days,
             thermal=thermal,
             slot_overrides=data.get(ATTR_SLOT_OVERRIDES, {}),
+            preheat_markers={
+                day: PreHeatMarker.from_dict(marker)
+                for day, marker in data.get(ATTR_PREHEAT_MARKERS, {}).items()
+                if day in WEEKDAYS
+            },
             holiday_target=ScheduleSlot.from_dict(
                 data.get(
                     ATTR_HOLIDAY_TARGET,
@@ -472,6 +518,56 @@ class ScheduleStorage:
             preset_temperatures=zone.thermal.preset_temperatures,
         )
         self.async_update_thermal_params(zone_id, thermal)
+
+    @callback
+    def async_clear_heat_history(self, zone_id: str) -> None:
+        """Remove every learned heat-up sample for a zone."""
+        zone = self.zones[zone_id]
+        self.async_update_thermal_params(
+            zone_id, replace(zone.thermal, history=[])
+        )
+
+    @callback
+    def async_set_preset_temperature(
+        self, zone_id: str, preset: str, temperature: float
+    ) -> None:
+        """Set one persisted preset-to-temperature mapping."""
+        zone = self.zones[zone_id]
+        presets = dict(zone.thermal.preset_temperatures)
+        presets[preset] = float(temperature)
+        self.async_update_thermal_params(
+            zone_id, replace(zone.thermal, preset_temperatures=presets)
+        )
+
+    @callback
+    def async_remove_preset_temperature(self, zone_id: str, preset: str) -> bool:
+        """Remove one persisted preset-to-temperature mapping."""
+        zone = self.zones[zone_id]
+        if preset not in zone.thermal.preset_temperatures:
+            return False
+        presets = dict(zone.thermal.preset_temperatures)
+        del presets[preset]
+        self.async_update_thermal_params(
+            zone_id, replace(zone.thermal, preset_temperatures=presets)
+        )
+        return True
+
+    # ------------------------------------------------------------------
+    # Persisted pre-heat markers
+    # ------------------------------------------------------------------
+
+    @callback
+    def async_set_preheat_marker(
+        self, zone_id: str, day: str, marker: PreHeatMarker
+    ) -> None:
+        """Store the most recent pre-heat band for ``day``."""
+        if day not in WEEKDAYS:
+            raise ValueError(f"Invalid weekday {day!r}")
+        zone = self.zones[zone_id]
+        markers = dict(zone.preheat_markers)
+        markers[day] = marker
+        self.zones[zone_id] = replace(zone, preheat_markers=markers)
+        self.async_schedule_save()
 
     # ------------------------------------------------------------------
     # Slot override tracking (skipped / rolled-back occurrences)

@@ -18,6 +18,7 @@ from .const import (
     EVENT_ZONE_REMOVED,
     EVENT_SCHEDULE_UPDATED,
     EVENT_TRANSITION_EXECUTED,
+    EVENT_PREHEAT_UPDATE,
     EVENT_HOLIDAY_UPDATED,
     ATTR_ZONE_ID,
     ATTR_ZONE_NAME,
@@ -255,6 +256,7 @@ async def ws_subscribe(hass: HomeAssistant, connection, msg) -> None:
         EVENT_ZONE_REMOVED,
         EVENT_SCHEDULE_UPDATED,
         EVENT_TRANSITION_EXECUTED,
+        EVENT_PREHEAT_UPDATE,
         EVENT_HOLIDAY_UPDATED,
     ):
         listeners.append(

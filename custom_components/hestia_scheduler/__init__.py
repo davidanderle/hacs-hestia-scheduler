@@ -27,6 +27,13 @@ from .const import (
     SERVICE_SET_HOLIDAY,
     SERVICE_CLEAR_HOLIDAY,
     SERVICE_SET_ZONE_HOLIDAY_TARGET,
+    SERVICE_SET_THERMAL_PARAMETERS,
+    SERVICE_RESET_THERMAL_PARAMETERS,
+    SERVICE_CLEAR_HEAT_HISTORY,
+    SERVICE_SET_PRESET_TEMPERATURE,
+    SERVICE_REMOVE_PRESET_TEMPERATURE,
+    DEFAULT_HEAT_RATE_UNDERFLOOR,
+    DEFAULT_LOSS_FACTOR,
     VALID_PRESETS,
     WEEKDAYS,
     EVENT_ZONE_UPDATED,
@@ -221,6 +228,16 @@ def _async_register_services(hass: HomeAssistant) -> None:
     def _get_coordinator():
         return hass.data[DOMAIN]["coordinator"]
 
+    def _get_zone_or_error(zone_id: str):
+        store = hass.data[DOMAIN]["store"]
+        zone = store.async_get_zone(zone_id)
+        if zone is None:
+            raise ServiceValidationError(f"Zone {zone_id!r} not found")
+        return store, zone
+
+    def _publish_zone_update(zone_id: str) -> None:
+        async_dispatcher_send(hass, EVENT_ZONE_UPDATED, zone_id)
+
     async def _svc_set_schedule(call) -> None:
         coordinator = _get_coordinator()
         coordinator.async_update_zone_schedule(
@@ -284,6 +301,81 @@ def _async_register_services(hass: HomeAssistant) -> None:
         except (KeyError, ValueError) as err:
             raise ServiceValidationError(str(err)) from err
 
+    async def _svc_set_thermal_parameters(call) -> None:
+        from dataclasses import replace
+
+        zone_id = call.data["zone_id"]
+        store, zone = _get_zone_or_error(zone_id)
+        if "base_heat_rate" not in call.data and "loss_factor" not in call.data:
+            raise ServiceValidationError(
+                "Provide base_heat_rate, loss_factor, or both"
+            )
+        base_rate = call.data.get("base_heat_rate", zone.thermal.base_heat_rate)
+        loss_factor = call.data.get("loss_factor", zone.thermal.loss_factor)
+        if not 0.05 <= base_rate <= 5.0:
+            raise ServiceValidationError(
+                "base_heat_rate must be between 0.05 and 5.0 °C/hr"
+            )
+        if not 0.005 <= loss_factor <= 0.1:
+            raise ServiceValidationError(
+                "loss_factor must be between 0.005 and 0.1"
+            )
+        store.async_update_thermal_params(
+            zone_id,
+            replace(
+                zone.thermal,
+                base_heat_rate=float(base_rate),
+                loss_factor=float(loss_factor),
+            ),
+        )
+        _publish_zone_update(zone_id)
+
+    async def _svc_reset_thermal_parameters(call) -> None:
+        from dataclasses import replace
+
+        zone_id = call.data["zone_id"]
+        store, zone = _get_zone_or_error(zone_id)
+        store.async_update_thermal_params(
+            zone_id,
+            replace(
+                zone.thermal,
+                base_heat_rate=DEFAULT_HEAT_RATE_UNDERFLOOR,
+                loss_factor=DEFAULT_LOSS_FACTOR,
+            ),
+        )
+        _publish_zone_update(zone_id)
+
+    async def _svc_clear_heat_history(call) -> None:
+        zone_id = call.data["zone_id"]
+        store, _zone = _get_zone_or_error(zone_id)
+        store.async_clear_heat_history(zone_id)
+        _publish_zone_update(zone_id)
+
+    async def _svc_set_preset_temperature(call) -> None:
+        zone_id = call.data["zone_id"]
+        _store, _zone = _get_zone_or_error(zone_id)
+        temperature = call.data["temperature"]
+        if not 5.0 <= temperature <= 30.0:
+            raise ServiceValidationError(
+                "temperature must be between 5 and 30 °C"
+            )
+        thermal: ThermalModel = hass.data[DOMAIN]["thermal"]
+        thermal.set_preset_temperature(
+            zone_id, call.data["preset"], float(temperature)
+        )
+        _publish_zone_update(zone_id)
+
+    async def _svc_remove_preset_temperature(call) -> None:
+        zone_id = call.data["zone_id"]
+        _store, _zone = _get_zone_or_error(zone_id)
+        thermal: ThermalModel = hass.data[DOMAIN]["thermal"]
+        preset = call.data["preset"]
+        if not thermal.remove_preset_temperature(zone_id, preset):
+            raise ServiceValidationError(
+                f"Zone {zone_id!r} has no stored temperature for preset {preset!r}"
+            )
+        _publish_zone_update(zone_id)
+
     hass.services.async_register(
         DOMAIN, SERVICE_SET_ZONE_SCHEDULE, _svc_set_schedule,
         schema=vol.Schema({
@@ -329,6 +421,38 @@ def _async_register_services(hass: HomeAssistant) -> None:
             vol.Required("zone_id"): cv.string,
             vol.Exclusive("preset", "holiday_target"): vol.In(VALID_PRESETS),
             vol.Exclusive("temperature", "holiday_target"): vol.Coerce(float),
+        }),
+    )
+    zone_schema = {vol.Required("zone_id"): cv.string}
+    hass.services.async_register(
+        DOMAIN, SERVICE_SET_THERMAL_PARAMETERS, _svc_set_thermal_parameters,
+        schema=vol.Schema({
+            vol.Required("zone_id"): cv.string,
+            vol.Optional("base_heat_rate"): vol.Coerce(float),
+            vol.Optional("loss_factor"): vol.Coerce(float),
+        }),
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_RESET_THERMAL_PARAMETERS, _svc_reset_thermal_parameters,
+        schema=vol.Schema(zone_schema),
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_CLEAR_HEAT_HISTORY, _svc_clear_heat_history,
+        schema=vol.Schema(zone_schema),
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_SET_PRESET_TEMPERATURE, _svc_set_preset_temperature,
+        schema=vol.Schema({
+            vol.Required("zone_id"): cv.string,
+            vol.Required("preset"): vol.In(VALID_PRESETS),
+            vol.Required("temperature"): vol.Coerce(float),
+        }),
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_REMOVE_PRESET_TEMPERATURE, _svc_remove_preset_temperature,
+        schema=vol.Schema({
+            vol.Required("zone_id"): cv.string,
+            vol.Required("preset"): vol.In(VALID_PRESETS),
         }),
     )
     _LOGGER.debug("Hestia Scheduler services registered")
