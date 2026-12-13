@@ -486,7 +486,7 @@ class ZoneTimer:
     ) -> None:
         """Apply the target temperature early so the room reaches it by next_dt."""
         self._cancel_preheat_timer()
-        if self._manual_skip or self.preheating:
+        if self._manual_skip:
             return
 
         current_temp = self.thermal.get_current_temp(self.zone_id)
@@ -503,6 +503,17 @@ class ZoneTimer:
             )
             async_dispatcher_send(self.hass, EVENT_PREHEAT_UPDATE, self.zone_id)
             return
+
+        # Learning can continue past the target slot.  If the following
+        # warming slot's pre-heat begins first, close the old sample before
+        # replacing the single set of in-memory tracking fields.
+        if self.preheating or self._preheat_start_time is not None:
+            if next_dt == self._preheat_target_slot_dt:
+                return
+            self._record_preheat_sample(
+                completed=False, context="when the next pre-heat started"
+            )
+            self._reset_preheat_state()
 
         self.preheating = True
 
@@ -898,9 +909,13 @@ class ZoneTimer:
         self._preheat_target_temp = None
 
     def _write_preheat_marker(
-        self, reached_temp: float | None, completed: bool
+        self,
+        reached_temp: float | None,
+        completed: bool,
+        *,
+        tracking_ended_at: datetime | None = None,
     ) -> None:
-        """Persist the current cycle's card marker for its target weekday."""
+        """Persist the current cycle's card marker for its target slot."""
         if (
             self._preheat_marker_day is None
             or self._preheat_start_time is None
@@ -918,23 +933,39 @@ class ZoneTimer:
                 start_temp=self._preheat_start_temp,
                 reached_temp=reached_temp,
                 completed=completed,
+                tracking_ended_at=(
+                    tracking_ended_at.isoformat()
+                    if tracking_ended_at is not None
+                    else None
+                ),
             ),
         )
         async_dispatcher_send(self.hass, EVENT_PREHEAT_UPDATE, self.zone_id)
 
     def _record_preheat_sample(self, *, completed: bool, context: str) -> None:
         """Record one sample and log truthfully whether the model accepted it."""
-        if self._preheat_start_time is None or self._preheat_start_temp is None:
+        if self._preheat_start_time is None:
             return
         current = self.thermal.get_current_temp(self.zone_id)
+        now = dt_util.utcnow()
         if current is None:
             _LOGGER.info(
                 "Zone %s: heat event rejected %s: current temperature unavailable",
                 self.zone_id, context,
             )
-            self._write_preheat_marker(None, completed=False)
+            self._write_preheat_marker(
+                None, completed=False, tracking_ended_at=now
+            )
             return
-        now = dt_util.utcnow()
+        if self._preheat_start_temp is None:
+            _LOGGER.info(
+                "Zone %s: heat event rejected %s: start temperature unavailable",
+                self.zone_id, context,
+            )
+            self._write_preheat_marker(
+                current, completed=False, tracking_ended_at=now
+            )
+            return
         minutes = (now - self._preheat_start_time).total_seconds() / 60.0
         result = self.thermal.record_heat_event(
             zone_id=self.zone_id,
@@ -944,7 +975,9 @@ class ZoneTimer:
             minutes_to_reach=minutes,
             completed=completed,
         )
-        self._write_preheat_marker(current, completed=completed)
+        self._write_preheat_marker(
+            current, completed=completed, tracking_ended_at=now
+        )
         if result.accepted:
             _LOGGER.info(
                 "Zone %s: heat event recorded %s "
@@ -964,7 +997,9 @@ class ZoneTimer:
         """Undo a running pre-heat: restore the active slot, discard learning data."""
         self._cancel_preheat_timer()
         self._write_preheat_marker(
-            self.thermal.get_current_temp(self.zone_id), completed=False
+            self.thermal.get_current_temp(self.zone_id),
+            completed=False,
+            tracking_ended_at=dt_util.utcnow(),
         )
         self._reset_preheat_state()
         zone = self.store.async_get_zone(self.zone_id)
@@ -997,7 +1032,9 @@ class ZoneTimer:
         )
         self._cancel_preheat_timer()
         self._write_preheat_marker(
-            self.thermal.get_current_temp(self.zone_id), completed=False
+            self.thermal.get_current_temp(self.zone_id),
+            completed=False,
+            tracking_ended_at=dt_util.utcnow(),
         )
         self._reset_preheat_state()
         async_dispatcher_send(self.hass, EVENT_PREHEAT_UPDATE, self.zone_id)

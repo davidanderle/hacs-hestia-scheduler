@@ -99,8 +99,11 @@ class HestiaSchedulerCoordinator(DataUpdateCoordinator):
             result[ATTR_DAYS][day] = [s.to_dict() for s in zone.days.get(day, [])]
         result[ATTR_SLOT_OVERRIDES] = zone.slot_overrides
         result[ATTR_PREHEAT_MARKERS] = {
-            day: marker.to_dict()
-            for day, marker in zone.preheat_markers.items()
+            day: {
+                slot_time: marker.to_dict()
+                for slot_time, marker in markers.items()
+            }
+            for day, markers in zone.preheat_markers.items()
         }
         result[ATTR_HOLIDAY_TARGET] = zone.holiday_target.to_dict()
         if self.engine:

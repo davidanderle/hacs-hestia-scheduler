@@ -145,10 +145,10 @@ class HestiaScheduleDayRow extends HTMLElement {
     this._render();
   }
   set preheat(p) {
-    const key = p ? `${p.active}|${p.startMinutes}|${p.nextSlotMinutes}|${p.isLive}` : "";
+    const key = JSON.stringify(p ?? []);
     if (key === this._preheatKey) return;
     this._preheatKey = key;
-    this._preheat = p;
+    this._preheat = p ?? [];
     this._render();
   }
   set heatingOn(v) {
@@ -251,15 +251,16 @@ class HestiaScheduleDayRow extends HTMLElement {
         ).join("")
       : "";
 
-    let preheatHtml = "";
-    const ph = this._preheat;
-    if (ph && ph.active && ph.startMinutes < ph.nextSlotMinutes) {
+    const preheatHtml = (this._preheat ?? []).map(ph => {
+      if (!ph.active || ph.startMinutes >= ph.endMinutes) return "";
       const gradLeft = (ph.startMinutes / TOTAL_MINS * 100).toFixed(3);
-      const gradWidth = ((ph.nextSlotMinutes - ph.startMinutes) / TOTAL_MINS * 100).toFixed(3);
-      const gradOpacity = 1.0;
+      const gradWidth = ((ph.endMinutes - ph.startMinutes) / TOTAL_MINS * 100).toFixed(3);
       const fireLeft = (ph.startMinutes / TOTAL_MINS * 100).toFixed(3);
-      preheatHtml = `<div style="position:absolute;top:0;height:100%;left:${gradLeft}%;width:${gradWidth}%;background:linear-gradient(to right, ${ph.currentSlotColor}, ${ph.nextSlotColor});z-index:3;pointer-events:none;opacity:${gradOpacity};"></div><div style="position:absolute;bottom:0;left:${fireLeft}%;z-index:5;pointer-events:none;line-height:0;transform:translateX(-50%);filter:drop-shadow(0 0 1px rgba(0,0,0,.9));"><ha-icon icon="mdi:fire" style="--mdc-icon-size:10px;color:var(--error-color,#ef5350);"></ha-icon></div>`;
-    }
+      const fire = ph.showFire
+        ? `<div style="position:absolute;bottom:0;left:${fireLeft}%;z-index:5;pointer-events:none;line-height:0;transform:translateX(-50%);filter:drop-shadow(0 0 1px rgba(0,0,0,.9));"><ha-icon icon="mdi:fire" style="--mdc-icon-size:10px;color:var(--error-color,#ef5350);"></ha-icon></div>`
+        : "";
+      return `<div style="position:absolute;top:0;height:100%;left:${gradLeft}%;width:${gradWidth}%;background:linear-gradient(to right, ${ph.currentSlotColor}, ${ph.nextSlotColor});z-index:3;pointer-events:none;opacity:1;"></div>${fire}`;
+    }).join("");
 
     let timeIndicator = "";
     if (this._isToday) {
@@ -658,7 +659,7 @@ class HestiaScheduleCard extends HTMLElement {
         el.isToday = el.dataset.today === "true";
         el.disabled = !zone.enabled;
         el.holiday = zone.holiday;
-        el.preheat = this._buildPreheatInfo(zone, el.dataset.day);
+        el.preheat = this._buildPreheatInfos(zone, el.dataset.day);
         if (el.dataset.today === "true") el.heatingOn = heating;
       });
     }
@@ -673,7 +674,7 @@ class HestiaScheduleCard extends HTMLElement {
     const today = todayWeekday();
     const row = this.querySelector(`hestia-day-row[data-day="${today}"]`);
     if (!row) return;
-    row.preheat = this._buildPreheatInfo(zone, today);
+    row.preheat = this._buildPreheatInfos(zone, today);
     const climateState = this._hass?.states?.[zone.climate_entity];
     row.heatingOn = climateState?.attributes?.hvac_action === "heating";
   }
@@ -691,55 +692,120 @@ class HestiaScheduleCard extends HTMLElement {
     return fallback;
   }
 
-  _buildPreheatGradient(zone, day, startTimeStr, nextSlotTime, isLive) {
+  _activeSlotAt(zone, day, atMinutes) {
+    const dayIdx = WEEKDAYS.indexOf(day);
+    for (let back = 0; back <= 6; back++) {
+      const candidateDay = WEEKDAYS[(dayIdx - back + 7) % 7];
+      const slots = [...(zone.days[candidateDay] ?? [])]
+        .sort((a, b) => timeToMinutes(a.time) - timeToMinutes(b.time));
+      const candidates = back === 0
+        ? slots.filter(slot => timeToMinutes(slot.time) <= atMinutes)
+        : slots;
+      if (candidates.length) return candidates[candidates.length - 1];
+    }
+    return null;
+  }
+
+  _buildPreheatGradient(zone, targetDay, rowDay, marker, isLive) {
     let startMins;
     try {
-      const d = new Date(startTimeStr);
+      const d = new Date(marker.start_time);
       if (isNaN(d.getTime())) return null;
       startMins = d.getHours() * 60 + d.getMinutes();
     } catch {}
     if (startMins === undefined) return null;
 
-    const nextSlotMins = timeToMinutes(nextSlotTime);
-    const slots = zone.days[day] ?? [];
-    const sorted = [...slots].sort((a, b) => timeToMinutes(a.time) - timeToMinutes(b.time));
-    let curSlot = null, nxtSlot = null;
-    for (let i = 0; i < sorted.length; i++) {
-      if (timeToMinutes(sorted[i].time) <= startMins) curSlot = sorted[i];
-      if (timeToMinutes(sorted[i].time) === nextSlotMins) nxtSlot = sorted[i];
+    const nextSlotMins = timeToMinutes(marker.target_slot_time);
+    const targetSlots = [...(zone.days[targetDay] ?? [])]
+      .sort((a, b) => timeToMinutes(a.time) - timeToMinutes(b.time));
+    const nxtSlot = targetSlots.find(slot => timeToMinutes(slot.time) === nextSlotMins);
+    if (!nxtSlot) return null;
+
+    const crossesMidnight = startMins > nextSlotMins;
+    const targetIdx = WEEKDAYS.indexOf(targetDay);
+    const startDay = crossesMidnight
+      ? WEEKDAYS[(targetIdx - 1 + 7) % 7]
+      : targetDay;
+    let pieceStart, pieceEnd, showFire;
+    if (rowDay === targetDay) {
+      pieceStart = crossesMidnight ? 0 : startMins;
+      pieceEnd = nextSlotMins;
+      showFire = !crossesMidnight;
+    } else if (
+      crossesMidnight &&
+      rowDay === WEEKDAYS[(targetIdx - 1 + 7) % 7]
+    ) {
+      pieceStart = startMins;
+      pieceEnd = TOTAL_MINS;
+      showFire = true;
+    } else {
+      return null;
     }
-    if (!curSlot) {
-      const dayIdx = WEEKDAYS.indexOf(day);
-      for (let back = 1; back <= 6; back++) {
-        const prevDay = WEEKDAYS[(dayIdx - back + 7) % 7];
-        const prevSlots = zone.days[prevDay] ?? [];
-        if (prevSlots.length) {
-          const prevSorted = [...prevSlots].sort((a, b) => timeToMinutes(a.time) - timeToMinutes(b.time));
-          curSlot = prevSorted[prevSorted.length - 1];
-          break;
-        }
-      }
-    }
-    if (!curSlot) curSlot = sorted[0];
-    if (!nxtSlot) nxtSlot = sorted[0];
+
+    const curSlot = this._activeSlotAt(zone, startDay, startMins) ?? nxtSlot;
     const fromColor = slotColor(curSlot, zone.preset_temperatures);
     const toColor = slotColor(nxtSlot, zone.preset_temperatures);
-    const info = {
+    let pieceFrom = fromColor;
+    let pieceTo = toColor;
+    if (crossesMidnight) {
+      const total = (TOTAL_MINS - startMins) + nextSlotMins;
+      const fraction = total > 0 ? (TOTAL_MINS - startMins) / total : 0.5;
+      const fromTemp = resolveTemp(curSlot, zone.preset_temperatures);
+      const toTemp = resolveTemp(nxtSlot, zone.preset_temperatures);
+      const boundary = tempColor(fromTemp + (toTemp - fromTemp) * fraction);
+      if (rowDay === targetDay) pieceFrom = boundary;
+      else pieceTo = boundary;
+    }
+    return {
       active: true, isLive,
-      startMinutes: startMins, nextSlotMinutes: nextSlotMins,
-      currentSlotColor: fromColor, nextSlotColor: toColor,
+      startMinutes: pieceStart, endMinutes: pieceEnd, showFire,
+      currentSlotColor: pieceFrom, nextSlotColor: pieceTo,
+      targetDay, targetSlotTime: marker.target_slot_time,
     };
-    return info;
   }
 
-  _buildPreheatInfo(zone, day) {
-    const marker = zone.preheat_markers?.[day];
-    if (!marker?.start_time || !marker?.target_slot_time) return null;
-    const state = day === todayWeekday() ? this._findPreheatState(zone.zone_id) : null;
-    const isLive = state?.attributes?.preheating === true && marker.completed !== true;
-    return this._buildPreheatGradient(
-      zone, day, marker.start_time, marker.target_slot_time, isLive
-    );
+  _buildPreheatInfos(zone, rowDay) {
+    const markers = {};
+    for (const [day, dayMarkers] of Object.entries(zone.preheat_markers ?? {})) {
+      // Also tolerate the old API shape during a rolling integration/card update.
+      const entries = dayMarkers?.start_time
+        ? {[dayMarkers.target_slot_time]: dayMarkers}
+        : dayMarkers;
+      markers[day] = {...(entries ?? {})};
+    }
+
+    const state = this._findPreheatState(zone.zone_id);
+    const attrs = state?.attributes ?? {};
+    if (
+      attrs.preheating === true &&
+      attrs.preheat_target_day && attrs.preheat_target_slot_time &&
+      attrs.preheat_started_at
+    ) {
+      const targetDay = attrs.preheat_target_day;
+      const slotTime = attrs.preheat_target_slot_time;
+      markers[targetDay] = {...(markers[targetDay] ?? {})};
+      markers[targetDay][slotTime] = {
+        start_time: attrs.preheat_started_at,
+        target_slot_time: slotTime,
+        start_temp: attrs.preheat_start_room_temp,
+        reached_temp: attrs.current_room_temp,
+        completed: false,
+        tracking_ended_at: null,
+        _live: true,
+      };
+    }
+
+    const gradients = [];
+    for (const [targetDay, dayMarkers] of Object.entries(markers)) {
+      for (const marker of Object.values(dayMarkers)) {
+        if (!marker?.start_time || !marker?.target_slot_time) continue;
+        const gradient = this._buildPreheatGradient(
+          zone, targetDay, rowDay, marker, marker._live === true
+        );
+        if (gradient) gradients.push(gradient);
+      }
+    }
+    return gradients;
   }
 
   _bindEvents() {

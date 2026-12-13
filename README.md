@@ -291,7 +291,11 @@ The pre-heat lead time is re-evaluated whenever the room or outside temperature 
 
 ### Pre-heat on the card
 
-When pre-heating is active or predicted, the card shows a **gradient overlay** blending from the current segment colour into the upcoming segment's colour. The last marker for each zone and weekday (start, target-slot time, start/reached temperatures and completion state) is stored in `.storage/hestia_scheduler.storage` and returned by the integration API. The card does not use browser `localStorage`, so every dashboard shows the same bands and they survive refreshes and restarts.
+When pre-heating is active or predicted, the card shows a **gradient overlay** blending from the current segment colour into the upcoming segment's colour. Markers are stored per zone, weekday and target slot (`preheat_markers[day]["HH:MM"]`), so every slot which needed pre-heating keeps its own band. A later week's occurrence replaces only the marker for the same slot. Each marker contains its start time, target-slot time, start/reached temperatures, completion state and `tracking_ended_at` (null while learning is still in progress).
+
+The markers live in `.storage/hestia_scheduler.storage` and are returned in the same nested shape by the coordinator API and pre-heat sensor. Existing one-marker-per-weekday storage is migrated automatically. Saving a day's schedule removes markers for deleted slots; copying a schedule therefore prunes the copied-to day in the same way. If a new pre-heat starts while the previous cycle is still learning, the previous cycle is first recorded as incomplete so samples cannot be mixed or lost.
+
+For a pre-heat which begins before midnight for a slot on the next day, the marker belongs to the **target slot's day**. The card draws the gradient as two continuous pieces: the end of the previous day's row and the beginning of the target day's row. Live sensor values replace the persisted marker for the slot currently pre-heating. The card does not use browser `localStorage`, so every dashboard shows the same bands and they survive refreshes and restarts.
 
 ---
 
@@ -586,11 +590,12 @@ The integration creates two sensor entities per zone, visible under **Settings â
 | `adjusted_heat_rate_c_hr` | Heat rate adjusted for current outside temp |
 | `lead_minutes` | Estimated pre-heat lead time |
 | `preheat_start_local` | When pre-heating will start (or did start) |
+| `preheat_target_day` / `preheat_target_slot_time` | Weekday and slot currently being pre-heated |
 | `resolved_target_temp` | Target temperature for the next slot |
 | `temp_delta` | Difference between target and current temp |
 | `preset_temp_cache` | Learned preset â†’ temperature mappings |
 | `loss_factor` | Current learned outside-temperature correction factor |
-| `preheat_markers` | Persisted last pre-heat marker for each weekday |
+| `preheat_markers` | Persisted markers keyed by weekday, then target slot time |
 
 ---
 

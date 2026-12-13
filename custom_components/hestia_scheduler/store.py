@@ -119,13 +119,14 @@ class HeatUpEvent:
 
 @dataclass
 class PreHeatMarker:
-    """Last pre-heat band recorded for one weekday."""
+    """One persisted pre-heat band, keyed by its target schedule slot."""
 
     start_time: str
     target_slot_time: str
     start_temp: float | None
     reached_temp: float | None
     completed: bool = False
+    tracking_ended_at: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -146,6 +147,11 @@ class PreHeatMarker:
                 else None
             ),
             completed=bool(data.get("completed", False)),
+            tracking_ended_at=(
+                str(data["tracking_ended_at"])
+                if data.get("tracking_ended_at") is not None
+                else None
+            ),
         )
 
 
@@ -232,9 +238,11 @@ class ZoneConfig:
     # Tracks slots that were skipped or rolled back this week.
     # Key: "day:HH:MM", value: {"at": ISO timestamp, "restored_preset": str|None, "restored_temp": float|None}
     slot_overrides: dict[str, dict] = field(default_factory=dict)
-    # Last pre-heat marker for each target-slot weekday.  Persisting this in
-    # HA storage keeps card bands consistent across browsers and restarts.
-    preheat_markers: dict[str, PreHeatMarker] = field(default_factory=dict)
+    # Last pre-heat marker for each weekday and target slot.  A new occurrence
+    # replaces only that slot's marker, not the other pre-heats on the day.
+    preheat_markers: dict[str, dict[str, PreHeatMarker]] = field(
+        default_factory=dict
+    )
     holiday_target: ScheduleSlot = field(
         default_factory=lambda: ScheduleSlot(time="00:00", preset="away")
     )
@@ -258,8 +266,12 @@ class ZoneConfig:
             ATTR_THERMAL: self.thermal.to_dict(),
             ATTR_SLOT_OVERRIDES: self.slot_overrides,
             ATTR_PREHEAT_MARKERS: {
-                day: marker.to_dict()
-                for day, marker in self.preheat_markers.items()
+                day: {
+                    slot_time: marker.to_dict()
+                    for slot_time, marker in markers.items()
+                }
+                for day, markers in self.preheat_markers.items()
+                if markers
             },
             ATTR_HOLIDAY_TARGET: self.holiday_target.to_dict(),
         }
@@ -270,7 +282,27 @@ class ZoneConfig:
         for day, slots in data.get(ATTR_DAYS, {}).items():
             days[day] = [ScheduleSlot.from_dict(s) for s in slots]
         thermal = ZoneThermalParams.from_dict(data.get(ATTR_THERMAL, {}))
-        return cls(
+        raw_markers = data.get(ATTR_PREHEAT_MARKERS, {})
+        markers: dict[str, dict[str, PreHeatMarker]] = {}
+        for day, day_markers in raw_markers.items():
+            if day not in WEEKDAYS or not isinstance(day_markers, dict):
+                continue
+            # Before per-slot markers were introduced, each weekday directly
+            # contained one marker.  Its own target_slot_time is the new key.
+            if "start_time" in day_markers:
+                marker = PreHeatMarker.from_dict(day_markers)
+                markers[day] = {marker.target_slot_time: marker}
+                continue
+            parsed: dict[str, PreHeatMarker] = {}
+            for slot_time, marker_data in day_markers.items():
+                marker = PreHeatMarker.from_dict(marker_data)
+                # The value is authoritative if an externally edited storage
+                # file has a key which disagrees with the marker payload.
+                parsed[marker.target_slot_time] = marker
+            if parsed:
+                markers[day] = parsed
+
+        zone = cls(
             zone_id=data[ATTR_ZONE_ID],
             name=data[ATTR_ZONE_NAME],
             climate_entity=data[ATTR_CLIMATE_ENTITY],
@@ -278,11 +310,7 @@ class ZoneConfig:
             days=days,
             thermal=thermal,
             slot_overrides=data.get(ATTR_SLOT_OVERRIDES, {}),
-            preheat_markers={
-                day: PreHeatMarker.from_dict(marker)
-                for day, marker in data.get(ATTR_PREHEAT_MARKERS, {}).items()
-                if day in WEEKDAYS
-            },
+            preheat_markers=markers,
             holiday_target=ScheduleSlot.from_dict(
                 data.get(
                     ATTR_HOLIDAY_TARGET,
@@ -290,6 +318,34 @@ class ZoneConfig:
                 )
             ),
         )
+        zone.prune_preheat_markers()
+        return zone
+
+    def prune_preheat_markers(self, day: str | None = None) -> bool:
+        """Drop markers which no longer have a corresponding schedule slot."""
+        changed = False
+        days = (day,) if day is not None else tuple(WEEKDAYS)
+        markers = {
+            marker_day: dict(day_markers)
+            for marker_day, day_markers in self.preheat_markers.items()
+        }
+        for marker_day in days:
+            valid_times = {slot.time for slot in self.days.get(marker_day, [])}
+            existing = markers.get(marker_day, {})
+            kept = {
+                slot_time: marker
+                for slot_time, marker in existing.items()
+                if slot_time in valid_times
+            }
+            if kept != existing:
+                changed = True
+            if kept:
+                markers[marker_day] = kept
+            else:
+                markers.pop(marker_day, None)
+        if changed:
+            self.preheat_markers = markers
+        return changed
 
 
 def _normalise_slots(slots: list[dict]) -> list[dict]:
@@ -361,12 +417,17 @@ class ScheduleStorage:
         """Load data from .storage/ into memory."""
         data = await self._store.async_load()
         zones: OrderedDict[str, ZoneConfig] = OrderedDict()
+        storage_changed = False
 
         if data is not None:
             for zone_data in data.get(ATTR_ZONES, []):
                 try:
                     zone = ZoneConfig.from_dict(zone_data)
                     zones[zone.zone_id] = zone
+                    if zone_data.get(ATTR_PREHEAT_MARKERS, {}) != zone.to_dict().get(
+                        ATTR_PREHEAT_MARKERS, {}
+                    ):
+                        storage_changed = True
                 except Exception as err:
                     _LOGGER.error("Failed to load zone %s: %s", zone_data.get(ATTR_ZONE_ID), err)
 
@@ -379,6 +440,10 @@ class ScheduleStorage:
                     _LOGGER.error("Failed to load holiday state: %s", err)
 
         self.zones = zones
+        if storage_changed:
+            # Persist legacy-marker migration and pruning without making the
+            # user wait for a later schedule edit.
+            self.async_schedule_save()
         _LOGGER.debug("Loaded %d zones from storage", len(self.zones))
 
     @callback
@@ -441,6 +506,7 @@ class ScheduleStorage:
         zone_dict = zone.to_dict()
         zone_dict[ATTR_DAYS][day] = _normalise_slots(slots)
         updated = ZoneConfig.from_dict(zone_dict)
+        updated.prune_preheat_markers(day)
         self.zones[zone_id] = updated
         self.async_schedule_save()
         return updated
@@ -560,12 +626,15 @@ class ScheduleStorage:
     def async_set_preheat_marker(
         self, zone_id: str, day: str, marker: PreHeatMarker
     ) -> None:
-        """Store the most recent pre-heat band for ``day``."""
+        """Store the latest pre-heat band for one target slot on ``day``."""
         if day not in WEEKDAYS:
             raise ValueError(f"Invalid weekday {day!r}")
         zone = self.zones[zone_id]
-        markers = dict(zone.preheat_markers)
-        markers[day] = marker
+        markers = {
+            marker_day: dict(day_markers)
+            for marker_day, day_markers in zone.preheat_markers.items()
+        }
+        markers.setdefault(day, {})[marker.target_slot_time] = marker
         self.zones[zone_id] = replace(zone, preheat_markers=markers)
         self.async_schedule_save()
 
