@@ -54,6 +54,7 @@ from .holiday import (
     HOLIDAY_RETURN_SAFETY_FACTOR,
     HolidayParseError,
     holiday_next_transition,
+    holiday_return_slot,
     parse_holiday_reply,
     validate_until,
 )
@@ -207,6 +208,11 @@ class ZoneTimer:
         self._preheat_target_slot_dt: datetime | None = None
         self._preheat_target_slot_time: str | None = None
         self._preheat_marker_day: str | None = None
+        self._preheat_slot: "ScheduleSlot | None" = None
+
+        # Holiday return target held after the return time when it is warmer
+        # than the scheduled slot: (slot, hold_until_utc).  In memory only.
+        self._return_hold: tuple["ScheduleSlot", datetime] | None = None
 
         # Exposed state for sensor entities
         self.active_slot: "ScheduleSlot | None" = None
@@ -215,6 +221,12 @@ class ZoneTimer:
         self.preheat_dt: datetime | None = None
         self.preheating: bool = False
         self.next_is_holiday_return: bool = False
+        # Look-ahead pre-heat plan: the slot/transition the pending (or
+        # running) pre-heat aims for.  May be later than next_slot when a
+        # cooler intermediate slot sits inside a warmer slot's lead time.
+        self.preheat_slot: "ScheduleSlot | None" = None
+        self.preheat_target_dt: datetime | None = None
+        self.preheat_is_holiday_return: bool = False
 
     def _holiday_window(self) -> tuple[datetime, datetime] | None:
         holiday = self.store.holiday
@@ -232,16 +244,42 @@ class ZoneTimer:
         if self._holiday_active(now):
             window = self._holiday_window()
             return zone.holiday_target, -1, window[0] if window else now
+        hold = self._active_return_hold(now)
+        if hold is not None:
+            return hold, -1, None
         return find_active_slot_with_start(zone, now)
+
+    def _active_return_hold(self, now: datetime) -> "ScheduleSlot | None":
+        """Return the held holiday-return slot until the next normal slot."""
+        if self._return_hold is None:
+            return None
+        slot, hold_until = self._return_hold
+        if now >= hold_until:
+            self._return_hold = None
+            return None
+        return slot
+
+    def _holiday_return_target(
+        self, zone: "ZoneConfig", until: datetime
+    ) -> tuple["ScheduleSlot | None", datetime | None]:
+        """Slot to reach by the return time: warmer of scheduled and Home."""
+        scheduled, transition = holiday_next_transition(
+            zone, until, find_active_slot
+        )
+        if scheduled is None:
+            return None, None
+        return_time = dt_util.as_local(until).strftime("%H:%M")
+        return (
+            holiday_return_slot(scheduled, return_time, self._resolve_target_temp),
+            transition,
+        )
 
     def _effective_next(
         self, zone: "ZoneConfig", now: datetime
     ) -> tuple["ScheduleSlot | None", datetime | None, bool]:
         window = self._holiday_window()
         if window and window[0] <= now < window[1]:
-            slot, transition = holiday_next_transition(
-                zone, window[1], find_active_slot
-            )
+            slot, transition = self._holiday_return_target(zone, window[1])
             return slot, transition, True
         slot, transition = find_next_slot(zone, now)
         return slot, transition, False
@@ -393,33 +431,32 @@ class ZoneTimer:
             now.isoformat(),
         )
 
-        # Calculate pre-heat lead time (never pre-heat a slot that will be skipped)
-        lead_minutes = 0 if self._manual_skip else self._calc_lead_minutes(
-            next_slot, holiday_return=is_holiday_return
+        # Pre-heat with look-ahead: a later, warmer slot may need to start
+        # heating before this transition (e.g. a cooler 16:00 slot inside the
+        # lead time of a 17:00 Home slot).  Never pre-heat if the next
+        # transition is being skipped.
+        plan = None if self._manual_skip else self._plan_preheat(
+            zone, now, next_slot, next_dt, is_holiday_return
         )
-        preheat_dt = next_dt - timedelta(minutes=lead_minutes) if lead_minutes > 0 else None
-        self.preheat_dt = preheat_dt
+        self._set_preheat_plan(plan)
 
-        if preheat_dt is not None and preheat_dt <= now + timedelta(seconds=30):
-            self.preheat_dt = now
-            _LOGGER.info(
-                "Zone %s: pre-heat window already open (%d min lead, preheat_dt=%s), starting now",
-                self.zone_id, lead_minutes, preheat_dt.isoformat(),
-            )
-            await self._async_start_preheat(next_slot, next_dt)
-
-        elif preheat_dt is not None:
-            @callback
-            def _on_preheat(_now):
-                self.hass.async_create_task(self._async_start_preheat(next_slot, next_dt))
-
-            self._preheat_timer_cancel = async_track_point_in_time(
-                self.hass, _on_preheat, preheat_dt
-            )
-            _LOGGER.debug(
-                "Zone %s: pre-heat timer set for %s (%d min lead)",
-                self.zone_id, preheat_dt.isoformat(), lead_minutes,
-            )
+        if plan is not None:
+            p_slot, p_dt, p_start, p_lead, _p_ret = plan
+            if p_start <= now + timedelta(seconds=30):
+                self.preheat_dt = now
+                _LOGGER.info(
+                    "Zone %s: pre-heat window for %s slot already open "
+                    "(%d min lead, start=%s), starting now",
+                    self.zone_id, p_slot.time, p_lead, p_start.isoformat(),
+                )
+                await self._async_start_preheat(p_slot, p_dt)
+            else:
+                self._arm_preheat_timer(p_slot, p_dt, p_start)
+                _LOGGER.debug(
+                    "Zone %s: pre-heat timer set for %s → %s slot at %s (%d min lead)",
+                    self.zone_id, p_start.isoformat(), p_slot.time,
+                    p_dt.isoformat(), p_lead,
+                )
 
         # Preemption: send notification preempt_lead_minutes BEFORE the transition
         if next_slot.preemptable:
@@ -477,6 +514,128 @@ class ZoneTimer:
 
         async_dispatcher_send(self.hass, EVENT_PREHEAT_UPDATE, self.zone_id)
 
+    def _set_return_hold(
+        self, zone: "ZoneConfig", slot: "ScheduleSlot", until: datetime
+    ) -> None:
+        """Hold a raised holiday-return target until the next normal slot.
+
+        Without this, any zone reload between the return and the next slot
+        (schedule edit, Holiday target edit, enabling the zone) would re-apply
+        the cooler scheduled slot the return time landed in.
+        """
+        scheduled, _ = find_active_slot(zone, until)
+        hold_until = find_next_slot(zone, until)[1]
+        if scheduled is None or hold_until is None or (
+            slot.preset == scheduled.preset
+            and slot.temperature == scheduled.temperature
+        ):
+            self._return_hold = None
+            return
+        self._return_hold = (slot, hold_until)
+        _LOGGER.info(
+            "Zone %s: holding holiday return target %s until %s",
+            self.zone_id, slot.preset or f"{slot.temperature}°C",
+            hold_until.isoformat(),
+        )
+
+    # ------------------------------------------------------------------
+    # Pre-heat planning (look-ahead)
+    # ------------------------------------------------------------------
+
+    def _plan_preheat(
+        self,
+        zone: "ZoneConfig",
+        now: datetime,
+        first_slot: "ScheduleSlot",
+        first_dt: datetime,
+        first_is_holiday_return: bool,
+    ) -> tuple["ScheduleSlot", datetime, datetime, int, bool] | None:
+        """Return the pre-heat to arm: (slot, slot_dt, start, lead, holiday_return).
+
+        Looks past the next transition to every later transition that could
+        still need heating to start before it.  Normal leads are capped at
+        DEFAULT_MAX_LEAD_MINUTES, so only transitions within that window after
+        the next one can qualify; anything later is planned again when the
+        next transition fires.  The candidate with the earliest start wins.
+        Because every candidate is estimated from the same room temperature,
+        an earlier start for a later slot implies it is the warmest target in
+        the window, so heating towards it never undershoots an intermediate
+        slot.
+        """
+        best = None
+        horizon = first_dt + timedelta(minutes=DEFAULT_MAX_LEAD_MINUTES)
+        current_known = self.thermal.get_current_temp(self.zone_id) is not None
+        for index, (slot, slot_dt, is_return) in enumerate(
+            self._iter_transitions(
+                zone, first_slot, first_dt, first_is_holiday_return, horizon
+            )
+        ):
+            if index > 0 and not current_known:
+                # Without a room temperature the minimum-lead fallback would
+                # make every later slot look like a pre-heat candidate.
+                break
+            lead = self._calc_lead_minutes(slot, holiday_return=is_return)
+            if lead <= 0:
+                continue
+            start = slot_dt - timedelta(minutes=lead)
+            if best is None or start < best[2]:
+                best = (slot, slot_dt, start, lead, is_return)
+        if best is not None and best[1] != first_dt:
+            _LOGGER.info(
+                "Zone %s: look-ahead pre-heat targets %s slot at %s "
+                "(start %s), beyond the next transition at %s",
+                self.zone_id, best[0].time, best[1].isoformat(),
+                best[2].isoformat(), first_dt.isoformat(),
+            )
+        return best
+
+    @staticmethod
+    def _iter_transitions(
+        zone: "ZoneConfig",
+        first_slot: "ScheduleSlot",
+        first_dt: datetime,
+        first_is_holiday_return: bool,
+        horizon: datetime,
+    ):
+        """Yield (slot, dt, is_holiday_return) from the next transition onwards."""
+        yield first_slot, first_dt, first_is_holiday_return
+        cursor = first_dt
+        for _ in range(96):
+            slot, slot_dt = find_next_slot(zone, cursor)
+            if slot is None or slot_dt is None or slot_dt <= cursor or slot_dt >= horizon:
+                return
+            yield slot, slot_dt, False
+            cursor = slot_dt
+
+    def _set_preheat_plan(
+        self, plan: tuple["ScheduleSlot", datetime, datetime, int, bool] | None
+    ) -> None:
+        if plan is None:
+            self.preheat_slot = None
+            self.preheat_target_dt = None
+            self.preheat_dt = None
+            self.preheat_is_holiday_return = False
+            return
+        slot, slot_dt, start, _lead, is_return = plan
+        self.preheat_slot = slot
+        self.preheat_target_dt = slot_dt
+        self.preheat_dt = start
+        self.preheat_is_holiday_return = is_return
+
+    def _arm_preheat_timer(
+        self, slot: "ScheduleSlot", slot_dt: datetime, start: datetime
+    ) -> None:
+        self._cancel_preheat_timer()
+
+        @callback
+        def _on_preheat(_now):
+            self._preheat_timer_cancel = None
+            self.hass.async_create_task(self._async_start_preheat(slot, slot_dt))
+
+        self._preheat_timer_cancel = async_track_point_in_time(
+            self.hass, _on_preheat, start
+        )
+
     # ------------------------------------------------------------------
     # Pre-heat start
     # ------------------------------------------------------------------
@@ -524,6 +683,7 @@ class ZoneTimer:
         self._preheat_target_temp = target_temp
         self._preheat_target_slot_dt = next_dt
         self._preheat_target_slot_time = next_slot.time
+        self._preheat_slot = next_slot
         self._preheat_marker_day = PYTHON_WEEKDAY_MAP[
             dt_util.as_local(next_dt).weekday()
         ]
@@ -651,8 +811,9 @@ class ZoneTimer:
                 self.zone_id,
                 "skip_next_transition service" if manual else "preemption response",
             )
-            if self.preheating:
+            if self.preheating and self._preheat_target_slot_dt == slot_dt:
                 # The pre-heat already applied the skipped slot: undo it.
+                # A look-ahead pre-heat for a LATER slot keeps running.
                 await self._async_revert_preheat()
             key = self._override_key(slot_dt, slot.time)
             self._record_slot_override(
@@ -667,6 +828,42 @@ class ZoneTimer:
         if self._preempt_task and not self._preempt_task.done():
             self._preempt_task.cancel()
             self._preempt_task = None
+
+        # A look-ahead pre-heat aims at a LATER slot.  An intermediate slot
+        # that is not warmer than that target must not interrupt it: the
+        # climate entity keeps the pre-heat target and the slot only becomes
+        # the schedule's nominal active slot (restored if the pre-heat is
+        # reverted).
+        if (
+            self.preheating
+            and self._preheat_target_slot_dt is not None
+            and slot_dt < self._preheat_target_slot_dt
+        ):
+            slot_temp = self._resolve_target_temp(slot)
+            target_temp = (
+                self._resolve_target_temp(self._preheat_slot)
+                if self._preheat_slot is not None
+                else self._preheat_target_temp
+            )
+            if slot_temp is None or target_temp is None or slot_temp <= target_temp:
+                _LOGGER.info(
+                    "Zone %s: %s slot reached while pre-heating for the %s slot "
+                    "(%s°C ≤ %s°C); keeping the pre-heat target",
+                    self.zone_id, slot.time, self._preheat_target_slot_time,
+                    slot_temp, target_temp,
+                )
+                self.active_slot = slot
+                if not holiday_return:
+                    self.store.async_clear_slot_override(
+                        self.zone_id, self._override_key(slot_dt, slot.time)
+                    )
+                if holiday_return:
+                    self._set_return_hold(zone, slot, slot_dt)
+                async_dispatcher_send(
+                    self.hass, EVENT_TRANSITION_EXECUTED, self.zone_id
+                )
+                await self._async_schedule_next()
+                return
 
         # A missed target keeps learning after the target slot begins.  The
         # cycle ends only when the target is reached, the following schedule
@@ -721,6 +918,8 @@ class ZoneTimer:
 
         # Apply the slot action
         await self._async_apply_slot(slot, is_recovery=False)
+        if holiday_return:
+            self._set_return_hold(zone, slot, slot_dt)
         # A holiday return happens at an arbitrary date/time, not at the
         # weekly slot's own key, so it must not alter rollback/skip markers.
         if not holiday_return:
@@ -899,6 +1098,7 @@ class ZoneTimer:
         self._preheat_target_slot_dt = None
         self._preheat_target_slot_time = None
         self._preheat_marker_day = None
+        self._preheat_slot = None
         self.preheating = False
 
     def _clear_preheat_sample(self) -> None:
@@ -1112,30 +1312,40 @@ class ZoneTimer:
         now = dt_util.utcnow()
         if now >= self.next_transition_dt:
             return
+        zone = self.store.async_get_zone(self.zone_id)
+        if zone is None:
+            return
 
-        lead_minutes = self._calc_lead_minutes(
-            self.next_slot, holiday_return=self.next_is_holiday_return
+        plan = self._plan_preheat(
+            zone, now, self.next_slot, self.next_transition_dt,
+            self.next_is_holiday_return,
         )
-        if lead_minutes <= 0:
-            self.preheat_dt = None
+        if plan is None:
+            self._set_preheat_plan(None)
             self._cancel_preheat_timer()
             return
 
-        preheat_dt = self.next_transition_dt - timedelta(minutes=lead_minutes)
-        self.preheat_dt = max(now, preheat_dt)
-        if preheat_dt <= now:
+        p_slot, p_dt, p_start, p_lead, _p_ret = plan
+        previous_start = self.preheat_dt
+        self._set_preheat_plan(plan)
+        if p_start <= now:
+            self.preheat_dt = now
             _LOGGER.info(
-                "Zone %s: temp change triggered pre-heat re-eval → lead %d min, starting now",
-                self.zone_id, lead_minutes,
+                "Zone %s: temp change triggered pre-heat re-eval → %s slot, "
+                "lead %d min, starting now",
+                self.zone_id, p_slot.time, p_lead,
             )
             self._cancel_preheat_timer()
-            self.hass.async_create_task(
-                self._async_start_preheat(self.next_slot, self.next_transition_dt)
-            )
-        elif self._preheat_timer_cancel is not None:
-            # Timer already set; only adjust if the new preheat_dt is significantly
-            # earlier (> 60s difference avoids constant timer churn).
-            pass
+            self.hass.async_create_task(self._async_start_preheat(p_slot, p_dt))
+        elif (
+            self._preheat_timer_cancel is None
+            or previous_start is None
+            or abs((p_start - previous_start).total_seconds()) > 60
+        ):
+            # Re-arm when no timer exists yet (e.g. the room cooled after the
+            # plan said no pre-heat was needed) or the start moved by more
+            # than a minute; smaller moves are ignored to avoid timer churn.
+            self._arm_preheat_timer(p_slot, p_dt, p_start)
 
     def _check_target_reached(self) -> None:
         """During pre-heating, check if the room reached the target temp.
@@ -1421,10 +1631,15 @@ class SchedulerEngine:
         if not active or not zone.enabled:
             return state
 
-        return_slot, _ = holiday_next_transition(zone, until_utc, find_active_slot)
+        timer = self._timers.get(zone_id)
+        if timer is not None:
+            return_slot, _ = timer._holiday_return_target(zone, until_utc)
+        else:
+            return_slot, _ = holiday_next_transition(
+                zone, until_utc, find_active_slot
+            )
         if return_slot is not None:
             state["return_target"] = return_slot.to_dict()
-        timer = self._timers.get(zone_id)
         if timer and timer.next_is_holiday_return and timer.next_slot is not None:
             if timer.preheat_dt is not None:
                 state["return_preheat_start"] = dt_util.as_local(

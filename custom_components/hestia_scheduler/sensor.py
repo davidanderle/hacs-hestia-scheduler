@@ -299,18 +299,23 @@ class HestiaPreHeatSensor(SensorEntity):
         current_temp = thermal.get_current_temp(self._zone_id)
         outside_temp = thermal.get_outside_temp(self._zone_id)
 
-        # Resolve the target temperature for the next slot
+        # The pre-heat may aim beyond the next transition (look-ahead), so
+        # target and lead refer to the planned pre-heat slot when one exists.
+        plan_slot = timer.preheat_slot or next_slot
+        plan_dt = timer.preheat_target_dt or next_dt
+
+        # Resolve the target temperature for the planned slot
         resolved_target = None
-        if next_slot is not None:
-            resolved_target = timer._resolve_target_temp(next_slot)
+        if plan_slot is not None:
+            resolved_target = timer._resolve_target_temp(plan_slot)
 
         # Compute lead time if we have enough info
         lead_minutes = None
         preheat_start = None
-        if timer.preheat_dt is not None and next_dt is not None:
+        if timer.preheat_dt is not None and plan_dt is not None:
             preheat_start = timer.preheat_dt
             lead_minutes = max(
-                0, round((next_dt - timer.preheat_dt).total_seconds() / 60)
+                0, round((plan_dt - timer.preheat_dt).total_seconds() / 60)
             )
         elif resolved_target is not None and current_temp is not None:
             lead_minutes = 0
@@ -350,12 +355,18 @@ class HestiaPreHeatSensor(SensorEntity):
             attrs["next_slot_time"] = next_slot.time
             attrs["next_preset"] = next_slot.preset
             attrs["next_temperature"] = next_slot.temperature
+        if plan_slot is not None:
+            attrs["planned_preheat_slot_time"] = plan_slot.time
+            attrs["planned_preheat_preset"] = plan_slot.preset
+            attrs["planned_preheat_temperature"] = plan_slot.temperature
             attrs["resolved_target_temp"] = resolved_target
             temp_delta = None
             if resolved_target is not None and current_temp is not None:
                 temp_delta = round(resolved_target - current_temp, 1)
             attrs["temp_delta"] = temp_delta
 
+        if plan_dt is not None:
+            attrs["planned_preheat_transition_local"] = dt_util.as_local(plan_dt).isoformat()
         if next_dt is not None:
             attrs["next_transition_utc"] = next_dt.isoformat()
             attrs["next_transition_local"] = dt_util.as_local(next_dt).isoformat()

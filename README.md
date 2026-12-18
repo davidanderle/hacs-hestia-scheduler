@@ -226,6 +226,8 @@ Each zone has a **Holiday mode** target, defaulting to the Away preset. Disabled
 
 Return dates must be in the future and no more than 60 days away. The phone/MQTT parser also accepts `3d`, `2w`, `36h`, `28/11`, `28/11 18:00` and `28/11/2026 18:00`. Date-only and day/week replies use 18:00. Normal schedule pre-heating retains its four-hour cap; the Holiday return estimate is uncapped and receives a 15% safety margin.
 
+The return target is the **warmer of the scheduled slot and the Home preset**, so the house is warm when you arrive even if the return time lands in a cooler slot (e.g. a 16:00 return during an Eco slot that precedes a 17:00 Home slot). A raised return target is held until the next scheduled slot. The hold is kept in memory: it survives zone reloads (schedule or Holiday target edits) but not a Home Assistant restart, after which the scheduled slot applies as normal. If the Home preset temperature is unknown, the scheduled slot is used.
+
 ---
 
 ## Preemptive Action (Bell Icon)
@@ -287,7 +289,11 @@ The model records the heat event as soon as the room temperature is within **0.3
 
 Accepted incomplete cycles are stored with `completed: false`. Logs say **recorded** only when the thermal model accepted the sample; rejected samples include the validation reason.
 
-The pre-heat lead time is re-evaluated whenever the room or outside temperature changes (via HA state change events), so the system adapts in real time if conditions shift (e.g. a sudden cold snap or opening a window). If the re-evaluation finds the room already at (or above) target, any pending pre-heat timer is cancelled.
+The pre-heat lead time is re-evaluated whenever the room or outside temperature changes (via HA state change events), so the system adapts in real time if conditions shift (e.g. a sudden cold snap or opening a window). If the re-evaluation finds the room already at (or above) target, any pending pre-heat timer is cancelled; if it finds a pre-heat is now needed or should start more than a minute earlier/later, the timer is re-armed.
+
+#### Look-ahead
+
+The scheduler does not only look at the next transition. Every later transition that could still need to start heating before the next one (i.e. within the four-hour lead cap after it, or the uncapped Holiday return) is evaluated from the current room temperature, and the pre-heat with the **earliest start** is armed. This covers a short cooler slot sitting inside a warmer slot's lead time, such as Eco at 16:00 followed by Home at 17:00: heating towards Home starts on time instead of only after the Eco slot begins. While that pre-heat runs, an intermediate slot that is not warmer than the pre-heat target becomes the nominal active slot but does not change the thermostat, and it does not end the learning sample. Skipping the intermediate slot (pre-emption or `skip_next_transition`) leaves the later pre-heat running. The pre-heat sensor exposes the planned target as `planned_preheat_slot_time`, `planned_preheat_preset`/`planned_preheat_temperature` and `planned_preheat_transition_local`; `lead_minutes` and `resolved_target_temp` refer to that planned slot.
 
 ### Pre-heat on the card
 

@@ -121,3 +121,38 @@ def holiday_next_transition(
     if slot is None:
         return None, None
     return replace(slot, preemptable=False), until
+
+
+HOLIDAY_RETURN_MIN_PRESET = "home"
+
+
+def holiday_return_slot(
+    scheduled: Any | None,
+    return_time: str,
+    resolve_temp: Callable[[Any], float | None],
+    *,
+    min_preset: str = HOLIDAY_RETURN_MIN_PRESET,
+) -> Any | None:
+    """Return the slot to reach (and hold) at the Holiday mode return time.
+
+    Coming home should be warm even when the normal schedule has a cooler slot
+    active at that moment (e.g. a 16:00 return into an Eco slot before a 17:00
+    Home slot).  The return target is therefore the warmer of the scheduled
+    slot and ``min_preset``.  The copy fires at ``return_time`` (local HH:MM)
+    so pre-heat markers and the card band end at the actual return.  It is
+    never preemptable.  If the ``min_preset`` temperature is unknown the
+    scheduled slot is used unchanged.
+    """
+    if scheduled is None:
+        return None
+    floor = replace(
+        scheduled, preset=min_preset, temperature=None, preemptable=False
+    )
+    floor_temp = resolve_temp(floor)
+    scheduled_temp = resolve_temp(scheduled)
+    chosen = scheduled
+    if floor_temp is not None and (
+        scheduled_temp is None or scheduled_temp < floor_temp
+    ):
+        chosen = floor
+    return replace(chosen, time=return_time, preemptable=False)
