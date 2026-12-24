@@ -8,7 +8,6 @@ from typing import Any, Callable
 
 DEFAULT_RETURN_TIME = time(18, 0)
 MAX_HOLIDAY_DAYS = 60
-HOLIDAY_RETURN_SAFETY_FACTOR = 1.15
 
 _RELATIVE_RE = re.compile(r"^(\d+)\s*([hdw])$", re.IGNORECASE)
 _DATE_RE = re.compile(

@@ -3,25 +3,32 @@
 Estimates how many minutes before a scheduled target time the PID thermostat
 should be set so the room reaches the target temperature on time.
 
-The model uses a per-zone linear heat-up rate adjusted for outside temperature,
-and refines it via an exponential moving average (EMA) after each observed
-heat-up event.
+Model
+-----
+    rate(outside) = base_heat_rate × max(0.3, 1 − loss_factor × (REF_OUTSIDE_TEMP − outside))
+    lead_minutes  = (target − current) / rate × 60 × PREHEAT_SAFETY_FACTOR
 
-Physics rationale
------------------
-For a well-insulated home with a low-temperature emitter (underfloor at ~35 C,
-thermaskirt at ~35-45 C) Newton's law of cooling gives roughly:
+Two parameters are learned per zone:
 
-    dT/dt ≈ base_rate × (1 - loss_factor × (ref_outside - outside_temp))
+* ``base_heat_rate`` (°C/hr) — the heat-up rate at the reference outside
+  temperature.  Updated after every accepted heat-up event by an exponential
+  moving average of the observed rate normalised to reference conditions.
+  The weight of a new event is ``max(THERMAL_EMA_ALPHA, 1 / (n + 1))`` so the
+  model converges quickly while the history is short.
+* ``loss_factor`` (1/°C) — how much a colder outside reduces the rate.  Only a
+  spread of outside temperatures can identify it, so it is re-fitted by a
+  recency-weighted least-squares regression over the recent history whenever
+  that history spans enough outside temperatures, and left unchanged
+  otherwise.
 
-where loss_factor captures how much colder outside air increases the thermal
-load that the emitter must overcome.  The clamped floor of 0.3 prevents
-unrealistic predictions on very cold days before we have enough training data.
+The 0.3 floor keeps predictions finite on very cold days before the loss
+factor has been learned.  The safety factor replaces the former "shortfall
+correction": a fit is unbiased, so without a margin roughly half of all
+arrivals would be late.
 """
 from __future__ import annotations
 
 import logging
-import datetime
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -29,32 +36,36 @@ import homeassistant.util.dt as dt_util
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import (
-    DEFAULT_HEAT_RATE_UNDERFLOOR,
-    DEFAULT_LOSS_FACTOR,
-    DEFAULT_REF_OUTSIDE_TEMP,
-    DEFAULT_MIN_LEAD_MINUTES,
     DEFAULT_MAX_LEAD_MINUTES,
+    DEFAULT_MIN_LEAD_MINUTES,
     EVENT_THERMAL_UPDATED,
+    PREHEAT_SAFETY_FACTOR,
+    REF_OUTSIDE_TEMP,
     THERMAL_EMA_ALPHA,
 )
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
-    from .store import ScheduleStorage, ZoneConfig, ZoneThermalParams, HeatUpEvent
+    from .store import ScheduleStorage, ZoneThermalParams
 
 _LOGGER = logging.getLogger(__name__)
 
-# Learning guards / least-squares fit settings
+# Learning guards
 MIN_LEARN_DELTA = 0.5          # °C: smaller rises are dominated by 0.1 °C sensor quantisation
 MIN_LEARN_MINUTES = 5.0        # min: shorter events carry no useful rate information
 MIN_OBSERVED_RATE = 0.02       # °C/hr: below this it is not a real heat-up
 MAX_OBSERVED_RATE = 10.0       # °C/hr: above this it is a glitch / external heat source
+BASE_RATE_MIN = 0.05
+BASE_RATE_MAX = 5.0
 LOSS_FACTOR_MIN = 0.005
 LOSS_FACTOR_MAX = 0.1
-FIT_WINDOW = 20                # most recent events used for the least-squares fit
-FIT_MIN_EVENTS = 5             # events (with outside temp) needed before fitting loss_factor
-FIT_MIN_OUTSIDE_SPREAD = 2.0   # °C std-dev of outside temp needed to identify the slope
-MAX_SHORTFALL_CORRECTION = 0.15
+RATE_ADJUSTMENT_FLOOR = 0.3
+
+# Loss-factor fit
+FIT_WINDOW = 20                # most recent events considered
+FIT_MIN_EVENTS = 5             # events (with outside temp) needed before fitting
+FIT_MIN_OUTSIDE_SPREAD = 2.0   # °C weighted std-dev of outside temp needed to identify the slope
+FIT_WEIGHT_DECAY = 0.9         # per-event age weight: the 20th most recent event weighs 0.12
 
 
 @dataclass(frozen=True)
@@ -91,10 +102,10 @@ class ThermalModel:
     ) -> int:
         """Return how many minutes before scheduled time to start heating.
 
-        Returns 0 if the room is already at or above target (no pre-heating
-        needed).  Normal scheduling uses DEFAULT_MAX_LEAD_MINUTES.  Passing
-        ``max_minutes=None`` leaves the estimate uncapped for a Holiday mode
-        return, where the return datetime itself bounds how early heat starts.
+        Returns 0 if the room is already at or above target.  Normal
+        scheduling uses DEFAULT_MAX_LEAD_MINUTES; ``max_minutes=None`` leaves
+        the estimate uncapped for a Holiday mode return, where the return
+        datetime itself bounds how early heat starts.
         """
         if current_temp >= target_temp:
             return 0
@@ -104,11 +115,10 @@ class ThermalModel:
             return DEFAULT_MIN_LEAD_MINUTES
 
         params = zone.thermal
-        effective_outside = outside_temp if outside_temp is not None else params.ref_outside_temp
-
-        adjusted_rate = self._adjusted_rate(params, effective_outside)
+        effective_outside = outside_temp if outside_temp is not None else REF_OUTSIDE_TEMP
+        adjusted_rate = adjusted_heat_rate(params, effective_outside)
         delta = target_temp - current_temp
-        lead = (delta / adjusted_rate) * 60.0  # minutes
+        lead = (delta / adjusted_rate) * 60.0 * PREHEAT_SAFETY_FACTOR
 
         lead = max(DEFAULT_MIN_LEAD_MINUTES, lead)
         if max_minutes is not None:
@@ -156,19 +166,8 @@ class ThermalModel:
         minutes_to_reach: float,
         completed: bool = True,
     ) -> LearningResult:
-        """Record an observed heat-up and update the model parameters.
-
-        The model is  rate = b - c * (ref_outside - outside),  with
-        loss_factor = c / b.  A single event cannot separate b from c (one
-        equation, two unknowns), so:
-
-        * loss_factor is only re-fitted by least squares over the recent
-          history, and only once the history spans a meaningful range of
-          outside temperatures;
-        * otherwise only base_heat_rate is updated (adaptive EMA), using the
-          current loss_factor to normalise the observation to ref_outside.
-        """
-        from .store import HeatUpEvent, ZoneThermalParams
+        """Record an observed heat-up and update the model parameters."""
+        from .store import HeatUpEvent
 
         zone = self.store.async_get_zone(zone_id)
         if zone is None:
@@ -198,92 +197,38 @@ class ThermalModel:
         )
         self.store.async_append_heat_event(zone_id, event)
 
-        # Re-read zone after append (store creates a new object)
         zone = self.store.async_get_zone(zone_id)
         if zone is None:
             return LearningResult(False, "zone disappeared while saving the event")
         params = zone.thermal
-
-        # Adaptive alpha: weight early observations more heavily so the model
-        # converges faster when history is short (1 event/day typical).
         n_events = len(params.history)
+
+        # 1. Slope: re-fit only when the recent history can identify it.
+        fitted_loss = self._fit_loss_factor(params.history)
+        new_loss = params.loss_factor if fitted_loss is None else fitted_loss
+
+        # 2. Level: EMA of the observation normalised to reference conditions
+        #    with the (possibly updated) slope.  Early observations weigh more
+        #    so the model converges in days rather than weeks.
         alpha = max(THERMAL_EMA_ALPHA, 1.0 / (n_events + 1))
+        effective_outside = outside_temp if outside_temp is not None else REF_OUTSIDE_TEMP
+        normalised_rate = observed_rate / _rate_adjustment(new_loss, effective_outside)
+        new_rate = alpha * normalised_rate + (1.0 - alpha) * params.base_heat_rate
+        new_rate = min(BASE_RATE_MAX, max(BASE_RATE_MIN, new_rate))
 
-        fit = self._fit_history(params)
-        if fit is not None:
-            new_rate, new_loss = fit
-            method = "lsq"
-        else:
-            # Base-rate-only EMA update.  Normalise the observation to
-            # ref_outside conditions with the *current* loss_factor.
-            effective_outside = (
-                outside_temp if outside_temp is not None else params.ref_outside_temp
-            )
-            current_adj = self._adjusted_rate(params, effective_outside)
-            if current_adj > 0:
-                normalised_rate = observed_rate * params.base_heat_rate / current_adj
-            else:
-                normalised_rate = observed_rate
-            new_rate = alpha * normalised_rate + (1.0 - alpha) * params.base_heat_rate
-            new_loss = params.loss_factor
-            method = "ema"
-
-        new_rate = max(0.05, min(5.0, new_rate))  # clamp to physical range
-        new_loss = max(LOSS_FACTOR_MIN, min(LOSS_FACTOR_MAX, new_loss))
-
-        updated_thermal = ZoneThermalParams(
-            base_heat_rate=new_rate,
-            loss_factor=new_loss,
-            ref_outside_temp=params.ref_outside_temp,
-            outside_temp_entity=params.outside_temp_entity,
-            history=list(zone.thermal.history),
-            preset_temperatures=params.preset_temperatures,
+        self.store.async_update_thermal_params(
+            zone_id,
+            replace(params, base_heat_rate=new_rate, loss_factor=new_loss),
         )
-        self.store.async_update_thermal_params(zone_id, updated_thermal)
         async_dispatcher_send(self.hass, EVENT_THERMAL_UPDATED, zone_id)
         _LOGGER.info(
-            "Zone %s thermal model updated (%s): rate %.3f→%.3f C/hr, "
-            "loss %.4f→%.4f (observed %.3f C/hr, alpha=%.2f, %d events)",
-            zone_id, method, params.base_heat_rate, new_rate, params.loss_factor,
-            new_loss, observed_rate, alpha, n_events,
+            "Zone %s thermal model updated: rate %.3f→%.3f C/hr, loss %.4f→%.4f%s "
+            "(observed %.3f C/hr, alpha=%.2f, %d events)",
+            zone_id, params.base_heat_rate, new_rate, params.loss_factor, new_loss,
+            "" if fitted_loss is None else " (re-fitted)",
+            observed_rate, alpha, n_events,
         )
-        return LearningResult(True, f"accepted using {method}", observed_rate)
-
-    def apply_shortfall_correction(
-        self,
-        zone_id: str,
-        shortfall: float,
-        planned_rise: float,
-    ) -> tuple[float, float, float] | None:
-        """Reduce base heat rate after a missed target.
-
-        The reduction is proportional to the fraction of the planned rise that
-        is still missing, with a hard 15% cap per target-slot event.  This path
-        deliberately does not use ``MIN_LEARN_DELTA``: even a small/quantised
-        cycle must make the next evening start earlier when the target was
-        missed.
-
-        Returns ``(old_rate, new_rate, correction_fraction)`` or ``None`` when
-        the zone or inputs are invalid.
-        """
-        zone = self.store.async_get_zone(zone_id)
-        if zone is None:
-            return None
-        try:
-            missing = float(shortfall)
-            expected = float(planned_rise)
-        except (TypeError, ValueError):
-            return None
-        if missing <= 0 or expected <= 0:
-            return None
-        correction = min(MAX_SHORTFALL_CORRECTION, missing / expected)
-        old_rate = zone.thermal.base_heat_rate
-        new_rate = max(0.05, old_rate * (1.0 - correction))
-        self.store.async_update_thermal_params(
-            zone_id, replace(zone.thermal, base_heat_rate=new_rate)
-        )
-        async_dispatcher_send(self.hass, EVENT_THERMAL_UPDATED, zone_id)
-        return old_rate, new_rate, correction
+        return LearningResult(True, "accepted", observed_rate)
 
     @classmethod
     def _validate_event(
@@ -292,7 +237,7 @@ class ThermalModel:
         reached_temp: float | None,
         minutes_to_reach: float | None,
     ) -> tuple[float | None, str]:
-        """Validate a normal learning sample and return a precise reason."""
+        """Validate a learning sample and return (rate, reason)."""
         try:
             delta = float(reached_temp) - float(start_temp)
             minutes = float(minutes_to_reach)
@@ -316,51 +261,41 @@ class ThermalModel:
             )
         return rate, "accepted"
 
-    @staticmethod
-    def _event_rate(
-        start_temp: float | None,
-        reached_temp: float | None,
-        minutes_to_reach: float | None,
-    ) -> float | None:
-        """Return the observed heat-up rate (°C/hr), or None if the event is
-        unusable for learning (too small a rise, too short, or implausible)."""
-        rate, _reason = ThermalModel._validate_event(
-            start_temp, reached_temp, minutes_to_reach
-        )
-        return rate
+    @classmethod
+    def _fit_loss_factor(cls, history) -> float | None:
+        """Recency-weighted least squares of  rate = b − k·x,  x = REF − outside.
 
-    def _fit_history(
-        self, params: "ZoneThermalParams"
-    ) -> tuple[float, float] | None:
-        """Least-squares fit of  rate = b - c*x,  x = ref_outside - outside,
-        over the most recent events.  Returns (base_heat_rate, loss_factor),
-        or None when there are too few events or too little spread in outside
-        temperature for the slope to be identifiable."""
-        xs: list[float] = []
-        ys: list[float] = []
-        for ev in list(params.history)[-FIT_WINDOW:]:
-            if ev.outside_temp is None:
+        Returns ``k / b`` (the loss factor), or None when there are too few
+        events or too little spread in outside temperature for the slope to
+        be identifiable.
+        """
+        samples: list[tuple[float, float]] = []
+        for event in list(history)[-FIT_WINDOW:]:
+            if event.outside_temp is None:
                 continue
-            rate = self._event_rate(ev.start_temp, ev.target_temp, ev.minutes_to_reach)
+            rate, _ = cls._validate_event(
+                event.start_temp, event.target_temp, event.minutes_to_reach
+            )
             if rate is None:
                 continue
-            xs.append(params.ref_outside_temp - float(ev.outside_temp))
-            ys.append(rate)
+            samples.append((REF_OUTSIDE_TEMP - float(event.outside_temp), rate))
 
-        n = len(xs)
+        n = len(samples)
         if n < FIT_MIN_EVENTS:
             return None
-        x_mean = sum(xs) / n
-        y_mean = sum(ys) / n
-        sxx = sum((x - x_mean) ** 2 for x in xs)
-        if (sxx / n) ** 0.5 < FIT_MIN_OUTSIDE_SPREAD:
+        weights = [FIT_WEIGHT_DECAY ** (n - 1 - i) for i in range(n)]
+        total = sum(weights)
+        x_mean = sum(w * x for w, (x, _) in zip(weights, samples)) / total
+        y_mean = sum(w * y for w, (_, y) in zip(weights, samples)) / total
+        sxx = sum(w * (x - x_mean) ** 2 for w, (x, _) in zip(weights, samples))
+        if (sxx / total) ** 0.5 < FIT_MIN_OUTSIDE_SPREAD:
             return None
-        sxy = sum((x - x_mean) * (y - y_mean) for x, y in zip(xs, ys))
-        c = -sxy / sxx
-        b = y_mean + c * x_mean
+        sxy = sum(w * (x - x_mean) * (y - y_mean) for w, (x, y) in zip(weights, samples))
+        k = -sxy / sxx
+        b = y_mean + k * x_mean
         if b <= 0:
             return None
-        return b, c / b
+        return min(LOSS_FACTOR_MAX, max(LOSS_FACTOR_MIN, k / b))
 
     # ------------------------------------------------------------------
     # Preset temperature resolution
@@ -424,20 +359,8 @@ class ThermalModel:
 
         self._preset_temp_cache[(zone_id, preset)] = temp
 
-        # Persist to store if this is a new or changed mapping
-        stored = zone.thermal.preset_temperatures
-        if stored.get(preset) != temp:
-            updated = {**stored, preset: temp}
-            from .store import ZoneThermalParams
-            new_thermal = ZoneThermalParams(
-                base_heat_rate=zone.thermal.base_heat_rate,
-                loss_factor=zone.thermal.loss_factor,
-                ref_outside_temp=zone.thermal.ref_outside_temp,
-                outside_temp_entity=zone.thermal.outside_temp_entity,
-                history=list(zone.thermal.history),
-                preset_temperatures=updated,
-            )
-            self.store.async_update_thermal_params(zone_id, new_thermal)
+        if zone.thermal.preset_temperatures.get(preset) != temp:
+            self.store.async_set_preset_temperature(zone_id, preset, temp)
             _LOGGER.info(
                 "Zone %s: learned preset '%s' = %.1f°C (persisted)",
                 zone_id, preset, temp,
@@ -464,14 +387,16 @@ class ThermalModel:
         """Return all known preset→temp mappings for a zone."""
         return {k[1]: v for k, v in self._preset_temp_cache.items() if k[0] == zone_id}
 
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
 
-    @staticmethod
-    def _adjusted_rate(params: "ZoneThermalParams", outside_temp: float) -> float:
-        """Compute heat-up rate adjusted for outside temperature."""
-        outside_delta = params.ref_outside_temp - outside_temp
-        adjustment = 1.0 - params.loss_factor * outside_delta
-        adjustment = max(0.3, adjustment)  # floor: never less than 30% of base rate
-        return params.base_heat_rate * adjustment
+# ----------------------------------------------------------------------
+# Model functions (module level so sensors need not reach into the class)
+# ----------------------------------------------------------------------
+
+def _rate_adjustment(loss_factor: float, outside_temp: float) -> float:
+    return max(RATE_ADJUSTMENT_FLOOR, 1.0 - loss_factor * (REF_OUTSIDE_TEMP - outside_temp))
+
+
+def adjusted_heat_rate(params: "ZoneThermalParams", outside_temp: float | None) -> float:
+    """Heat-up rate (°C/hr) adjusted for the given outside temperature."""
+    outside = outside_temp if outside_temp is not None else REF_OUTSIDE_TEMP
+    return params.base_heat_rate * _rate_adjustment(params.loss_factor, outside)

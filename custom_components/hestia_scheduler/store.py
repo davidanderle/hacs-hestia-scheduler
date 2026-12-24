@@ -23,7 +23,6 @@ from .const import (
     WEEKDAYS,
     DEFAULT_HEAT_RATE_UNDERFLOOR,
     DEFAULT_LOSS_FACTOR,
-    DEFAULT_REF_OUTSIDE_TEMP,
     ATTR_ZONE_ID,
     ATTR_ZONE_NAME,
     ATTR_CLIMATE_ENTITY,
@@ -39,7 +38,6 @@ from .const import (
     ATTR_THERMAL,
     ATTR_BASE_HEAT_RATE,
     ATTR_LOSS_FACTOR,
-    ATTR_REF_OUTSIDE_TEMP,
     ATTR_HEAT_HISTORY,
     ATTR_PREHEAT_MARKERS,
     ATTR_PRESET_TEMPERATURES,
@@ -196,9 +194,8 @@ class HolidayConfig:
 @dataclass
 class ZoneThermalParams:
     """Per-zone thermal model parameters."""
-    base_heat_rate: float = DEFAULT_HEAT_RATE_UNDERFLOOR   # C/hr
+    base_heat_rate: float = DEFAULT_HEAT_RATE_UNDERFLOOR   # C/hr at REF_OUTSIDE_TEMP
     loss_factor: float = DEFAULT_LOSS_FACTOR
-    ref_outside_temp: float = DEFAULT_REF_OUTSIDE_TEMP
     outside_temp_entity: str | None = None
     history: list[HeatUpEvent] = field(default_factory=list)
     preset_temperatures: dict[str, float] = field(default_factory=dict)
@@ -207,7 +204,6 @@ class ZoneThermalParams:
         return {
             ATTR_BASE_HEAT_RATE: self.base_heat_rate,
             ATTR_LOSS_FACTOR: self.loss_factor,
-            ATTR_REF_OUTSIDE_TEMP: self.ref_outside_temp,
             ATTR_OUTSIDE_TEMP_ENTITY: self.outside_temp_entity,
             ATTR_HEAT_HISTORY: [e.to_dict() for e in self.history],
             ATTR_PRESET_TEMPERATURES: self.preset_temperatures,
@@ -215,11 +211,12 @@ class ZoneThermalParams:
 
     @classmethod
     def from_dict(cls, data: dict) -> "ZoneThermalParams":
+        # Older storage also carried a per-zone "ref_outside_temp"; it was never
+        # anything but the constant REF_OUTSIDE_TEMP and is ignored here.
         history = [HeatUpEvent.from_dict(e) for e in data.get(ATTR_HEAT_HISTORY, [])]
         return cls(
             base_heat_rate=data.get(ATTR_BASE_HEAT_RATE, DEFAULT_HEAT_RATE_UNDERFLOOR),
             loss_factor=data.get(ATTR_LOSS_FACTOR, DEFAULT_LOSS_FACTOR),
-            ref_outside_temp=data.get(ATTR_REF_OUTSIDE_TEMP, DEFAULT_REF_OUTSIDE_TEMP),
             outside_temp_entity=data.get(ATTR_OUTSIDE_TEMP_ENTITY),
             history=history,
             preset_temperatures=data.get(ATTR_PRESET_TEMPERATURES, {}),
@@ -561,9 +558,7 @@ class ScheduleStorage:
     @callback
     def async_update_thermal_params(self, zone_id: str, thermal: ZoneThermalParams) -> None:
         zone = self.zones[zone_id]
-        zone_dict = zone.to_dict()
-        zone_dict[ATTR_THERMAL] = thermal.to_dict()
-        self.zones[zone_id] = ZoneConfig.from_dict(zone_dict)
+        self.zones[zone_id] = replace(zone, thermal=thermal)
         self.async_schedule_save()
 
     @callback
@@ -575,15 +570,7 @@ class ScheduleStorage:
         history.append(event)
         if len(history) > MAX_HEAT_HISTORY:
             history = history[-MAX_HEAT_HISTORY:]
-        thermal = ZoneThermalParams(
-            base_heat_rate=zone.thermal.base_heat_rate,
-            loss_factor=zone.thermal.loss_factor,
-            ref_outside_temp=zone.thermal.ref_outside_temp,
-            outside_temp_entity=zone.thermal.outside_temp_entity,
-            history=history,
-            preset_temperatures=zone.thermal.preset_temperatures,
-        )
-        self.async_update_thermal_params(zone_id, thermal)
+        self.async_update_thermal_params(zone_id, replace(zone.thermal, history=history))
 
     @callback
     def async_clear_heat_history(self, zone_id: str) -> None:

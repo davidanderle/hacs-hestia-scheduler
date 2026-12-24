@@ -40,6 +40,7 @@ from .const import (
     EVENT_HOLIDAY_UPDATED,
     EVENT_THERMAL_UPDATED,
 )
+from .thermal_model import adjusted_heat_rate
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -344,12 +345,8 @@ class HestiaPreHeatSensor(SensorEntity):
             lead_minutes = 0
 
         # Compute adjusted heat rate for display
-        adjusted_rate = None
         params = zone.thermal
-        if outside_temp is not None:
-            adjusted_rate = round(thermal._adjusted_rate(params, outside_temp), 4)
-        else:
-            adjusted_rate = round(thermal._adjusted_rate(params, params.ref_outside_temp), 4)
+        adjusted_rate = round(adjusted_heat_rate(params, outside_temp), 4)
 
         # Determine state
         if preheating:
@@ -370,7 +367,6 @@ class HestiaPreHeatSensor(SensorEntity):
             "outside_temp": round(outside_temp, 1) if outside_temp is not None else None,
             "base_heat_rate_c_hr": params.base_heat_rate,
             "loss_factor": params.loss_factor,
-            "ref_outside_temp": params.ref_outside_temp,
             "adjusted_heat_rate_c_hr": adjusted_rate,
         }
 

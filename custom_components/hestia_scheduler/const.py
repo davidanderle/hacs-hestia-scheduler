@@ -73,15 +73,17 @@ CONF_INITIAL_HEAT_RATE = "initial_heat_rate"
 CONF_ZONES = "zones"
 
 # -------------------------------------------------------------------
-# Thermal model defaults
+# Thermal model
 # -------------------------------------------------------------------
 DEFAULT_HEAT_RATE_UNDERFLOOR = 0.5   # C/hr (underfloor heating, slow)
 DEFAULT_HEAT_RATE_RADIATOR = 1.0     # C/hr (thermaskirt / radiator, faster)
 DEFAULT_LOSS_FACTOR = 0.03           # fraction reduction per degree C outside below ref
-DEFAULT_REF_OUTSIDE_TEMP = 10.0      # C, reference outside temp for base rate
+REF_OUTSIDE_TEMP = 10.0              # C, outside temperature at which base_heat_rate applies
 DEFAULT_MIN_LEAD_MINUTES = 5         # never pre-heat less than 5 minutes early
 DEFAULT_MAX_LEAD_MINUTES = 240       # cap at 4 hours
-THERMAL_EMA_ALPHA = 0.15             # learning rate for EMA updates
+PREHEAT_SAFETY_FACTOR = 1.10         # lead-time margin; a fit is unbiased, so
+                                     # without it about half of all arrivals are late
+THERMAL_EMA_ALPHA = 0.15             # steady-state learning rate for base_heat_rate
 MAX_HEAT_HISTORY = 50                # heat events to keep per zone
 PREHEAT_TARGET_TOLERANCE = 0.3       # °C — treat target as reached when within this
                                      # of the setpoint; accounts for PID controller
@@ -137,7 +139,6 @@ ATTR_PREEMPT_LEAD_MINUTES = "preempt_lead_minutes"
 ATTR_THERMAL = "thermal"
 ATTR_BASE_HEAT_RATE = "base_heat_rate"
 ATTR_LOSS_FACTOR = "loss_factor"
-ATTR_REF_OUTSIDE_TEMP = "ref_outside_temp"
 ATTR_HEAT_HISTORY = "history"
 ATTR_PREHEAT_MARKERS = "preheat_markers"
 ATTR_SHUTDOWN_TIME = "shutdown_time"

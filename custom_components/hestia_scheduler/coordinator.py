@@ -90,7 +90,6 @@ class HestiaSchedulerCoordinator(DataUpdateCoordinator):
             "thermal": {
                 "base_heat_rate": zone.thermal.base_heat_rate,
                 "loss_factor": zone.thermal.loss_factor,
-                "ref_outside_temp": zone.thermal.ref_outside_temp,
                 "outside_temp_entity": zone.thermal.outside_temp_entity,
             },
             "current_temperature": self._get_current_temp(zone),

@@ -121,7 +121,7 @@ def test_startup_without_room_temp_plans_after_first_report(
     assert preheat._attr_extra_state_attributes["lead_minutes"] is None
     assert nxt._attr_native_value is None
 
-    # First real report: 18 °C room, Home = 20 °C → 120 min at 1 °C/h.
+    # First real report: 18 °C room, Home = 20 °C → 120 min at 1 °C/h × 1.10.
     hass.states.values["climate.bedroom"] = FakeState(
         current_temperature=18.0, home_temp=20.0, eco_temp=16.0
     )
@@ -129,13 +129,13 @@ def test_startup_without_room_temp_plans_after_first_report(
     dispatched.clear()
     timer._on_temp_state_change(None)
 
-    assert armed == [at(15)]
-    assert timer.preheat_dt == at(15)
+    assert armed == [at(14, 48)]
+    assert timer.preheat_dt == at(14, 48)
     assert ("hestia_scheduler_preheat_update", "bedroom") in dispatched
     preheat._update_state()
     nxt._update_state()
-    assert preheat._attr_extra_state_attributes["lead_minutes"] == 120
-    assert nxt._attr_native_value == at(15)
+    assert preheat._attr_extra_state_attributes["lead_minutes"] == 132
+    assert nxt._attr_native_value == at(14, 48)
 
     # A repeated identical report neither re-arms nor re-dispatches.
     armed.clear()
@@ -239,13 +239,6 @@ def test_learning_sensors_follow_learning_and_service_changes(
     assert rate._attr_extra_state_attributes["history_count"] == 1
     assert rate._attr_extra_state_attributes["last_event_completed"] is True
     assert rate.writes == 1
-
-    # Shortfall correction: 1 of 4 °C missing → -15 % cap.
-    dispatched.clear()
-    timer.thermal.apply_shortfall_correction("bedroom", 1.0, 4.0)
-    assert dispatched == [("hestia_scheduler_thermal_updated", "bedroom")]
-    rate._on_event("bedroom")
-    assert rate._attr_native_value == 1.275
 
     # set_thermal_parameters / clear_heat_history write the store, then
     # dispatch EVENT_ZONE_UPDATED, which the sensors subscribe to.

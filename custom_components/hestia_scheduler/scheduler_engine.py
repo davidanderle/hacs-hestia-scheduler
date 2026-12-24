@@ -51,7 +51,6 @@ from .const import (
 )
 
 from .holiday import (
-    HOLIDAY_RETURN_SAFETY_FACTOR,
     HolidayParseError,
     holiday_next_transition,
     holiday_return_slot,
@@ -900,24 +899,12 @@ class ZoneTimer:
             if current is not None and target is not None:
                 shortfall = target - current
                 if shortfall > PREHEAT_TARGET_TOLERANCE:
-                    start = self._preheat_start_temp
-                    planned_rise = max(
-                        target - start if start is not None else shortfall,
-                        shortfall,
-                    )
-                    correction = self.thermal.apply_shortfall_correction(
-                        self.zone_id, shortfall, planned_rise
-                    )
                     self._write_preheat_marker(current, completed=False)
-                    if correction is not None:
-                        old_rate, new_rate, fraction = correction
-                        _LOGGER.info(
-                            "Zone %s: target slot started %.2f°C short; "
-                            "base heat rate %.3f→%.3f°C/hr (-%.1f%%); "
-                            "continuing learning until target or next slot",
-                            self.zone_id, shortfall, old_rate, new_rate,
-                            fraction * 100.0,
-                        )
+                    _LOGGER.info(
+                        "Zone %s: target slot started %.2f°C short; "
+                        "continuing learning until target or next slot",
+                        self.zone_id, shortfall,
+                    )
                 else:
                     self._record_preheat_sample(
                         completed=True, context="at target-slot start"
@@ -1332,14 +1319,12 @@ class ZoneTimer:
             outside,
             max_minutes=None if holiday_return else DEFAULT_MAX_LEAD_MINUTES,
         )
-        if holiday_return and lead > 0:
-            lead = int(round(lead * HOLIDAY_RETURN_SAFETY_FACTOR))
-            if lead > 48 * 60:
-                _LOGGER.warning(
-                    "Zone %s: holiday return lead estimate is unusually long (%d min)",
-                    self.zone_id,
-                    lead,
-                )
+        if holiday_return and lead > 48 * 60:
+            _LOGGER.warning(
+                "Zone %s: holiday return lead estimate is unusually long (%d min)",
+                self.zone_id,
+                lead,
+            )
         return lead
 
     # ------------------------------------------------------------------

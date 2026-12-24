@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import importlib.util
 from pathlib import Path
@@ -138,7 +139,6 @@ def make_store(store_module, *, base_rate=1.0):
         thermal=store_module.ZoneThermalParams(
             base_heat_rate=base_rate,
             loss_factor=0.03,
-            ref_outside_temp=10.0,
         ),
         days={
             "mon": [
@@ -197,9 +197,10 @@ def test_missed_target_continues_past_slot_then_completes(modules):
 
     asyncio.run(timer._async_on_transition(target_slot, target_dt))
 
+    # A miss no longer changes the model by itself; learning simply continues.
     assert timer.preheating is True
     assert timer._preheat_start_time is not None
-    assert store.async_get_zone("bedroom").thermal.base_heat_rate == pytest.approx(0.85)
+    assert store.async_get_zone("bedroom").thermal.base_heat_rate == pytest.approx(1.0)
 
     reached_at = target_dt + timedelta(minutes=30)
     set_now(modules, reached_at)
@@ -210,6 +211,8 @@ def test_missed_target_continues_past_slot_then_completes(modules):
     assert timer.preheating is False
     assert len(zone.thermal.history) == 1
     assert zone.thermal.history[0].completed is True
+    # 1.8 °C in 150 min = 0.72 °C/h, blended 50/50 with the prior 1.0.
+    assert zone.thermal.base_heat_rate == pytest.approx(0.86)
     assert zone.preheat_markers["mon"]["17:00"].completed is True
     assert zone.preheat_markers["mon"]["17:00"].reached_temp == pytest.approx(19.8)
 
@@ -236,14 +239,9 @@ def test_incomplete_cycle_stops_and_records_actual_rise_at_next_slot(modules):
     assert zone.preheat_markers["mon"]["17:00"].reached_temp == pytest.approx(19.2)
 
 
-def test_shortfall_correction_is_capped_and_bypasses_minimum_delta(modules):
+def test_small_rise_is_rejected_and_leaves_the_model_unchanged(modules):
     store = make_store(modules["store"], base_rate=1.0)
     thermal = modules["thermal_model"].ThermalModel(FakeHass(), store)
-
-    result = thermal.apply_shortfall_correction(
-        "bedroom", shortfall=1.5, planned_rise=2.0
-    )
-    assert result == pytest.approx((1.0, 0.85, 0.15))
 
     rejected = thermal.record_heat_event(
         "bedroom", 19.2, 19.6, 10.0, 120.0, completed=False
@@ -251,34 +249,59 @@ def test_shortfall_correction_is_capped_and_bypasses_minimum_delta(modules):
     assert rejected.accepted is False
     assert "below the 0.5°C minimum" in rejected.reason
     assert store.async_get_zone("bedroom").thermal.history == []
-    # The independent shortfall path still changed the model.
-    assert store.async_get_zone("bedroom").thermal.base_heat_rate == pytest.approx(0.85)
+    assert store.async_get_zone("bedroom").thermal.base_heat_rate == pytest.approx(1.0)
 
 
-def test_replayed_missed_evenings_grow_lead_until_target_is_on_time(modules):
-    store = make_store(modules["store"], base_rate=1.2)
-    thermal = modules["thermal_model"].ThermalModel(FakeHass(), store)
-    true_rate = 0.5
+def _simulate_evenings(modules, thermal, *, evenings, true_rate, true_loss, outside):
+    """Closed loop: estimate lead, heat at the true rate, record what happened."""
+    const = modules["const"]
     start, target = 18.0, 20.0
-    leads = []
-
-    for _evening in range(10):
-        lead = thermal.estimate_lead_minutes(
-            "bedroom", start, target, outside_temp=10.0
+    lates = []
+    for i in range(evenings):
+        out = outside[i % len(outside)]
+        lead = thermal.estimate_lead_minutes("bedroom", start, target, out)
+        rate = true_rate * (1 - true_loss * (const.REF_OUTSIDE_TEMP - out))
+        needed = (target - const.PREHEAT_TARGET_TOLERANCE - start) / rate * 60
+        lates.append(needed - lead)
+        thermal.record_heat_event(
+            "bedroom", start, target - const.PREHEAT_TARGET_TOLERANCE, out, needed
         )
-        leads.append(lead)
-        reached = min(target, start + true_rate * lead / 60.0)
-        shortfall = target - reached
-        if shortfall <= modules["const"].PREHEAT_TARGET_TOLERANCE:
-            break
-        thermal.apply_shortfall_correction(
-            "bedroom", shortfall=shortfall, planned_rise=target - start
-        )
+    return lates
 
-    assert len(leads) > 1
-    assert leads == sorted(leads)
-    assert all(b > a for a, b in zip(leads, leads[1:]))
-    assert shortfall <= modules["const"].PREHEAT_TARGET_TOLERANCE
+
+@pytest.mark.parametrize("initial_rate", [0.5, 1.5])
+def test_learning_converges_from_either_side_without_late_arrivals(modules, initial_rate):
+    store = make_store(modules["store"], base_rate=initial_rate)
+    thermal = modules["thermal_model"].ThermalModel(FakeHass(), store)
+
+    lates = _simulate_evenings(
+        modules, thermal, evenings=12, true_rate=0.8, true_loss=0.03,
+        outside=[10.0],
+    )
+
+    learned = store.async_get_zone("bedroom").thermal
+    assert learned.base_heat_rate == pytest.approx(0.8, rel=0.05)
+    # Constant outside temperature: the slope is not identifiable and is kept.
+    assert learned.loss_factor == pytest.approx(0.03)
+    # Once converged, the safety margin keeps every arrival on time or early.
+    assert all(late <= 0 for late in lates[3:])
+
+
+def test_loss_factor_is_learned_only_from_a_spread_of_outside_temperatures(modules):
+    store = make_store(modules["store"], base_rate=0.8)
+    thermal = modules["thermal_model"].ThermalModel(FakeHass(), store)
+    store.async_update_thermal_params(
+        "bedroom", replace(store.async_get_zone("bedroom").thermal, loss_factor=0.01)
+    )
+
+    _simulate_evenings(
+        modules, thermal, evenings=12, true_rate=0.8, true_loss=0.04,
+        outside=[2.0, 14.0, 6.0, 10.0, -2.0, 12.0],
+    )
+
+    learned = store.async_get_zone("bedroom").thermal
+    assert learned.loss_factor == pytest.approx(0.04, abs=0.005)
+    assert learned.base_heat_rate == pytest.approx(0.8, rel=0.05)
 
 
 def test_preheat_markers_round_trip_in_zone_storage(modules):

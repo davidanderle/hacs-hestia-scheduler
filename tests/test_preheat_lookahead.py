@@ -43,7 +43,6 @@ def build(modules, slots, *, room=15.0, base_rate=1.0, presets=None):
         thermal=store_module.ZoneThermalParams(
             base_heat_rate=base_rate,
             loss_factor=0.03,
-            ref_outside_temp=10.0,
             preset_temperatures=dict(presets or {}),
         ),
         days={"mon": [store_module.ScheduleSlot(**slot) for slot in slots]},
@@ -92,8 +91,9 @@ def test_lookahead_picks_warmer_later_slot_with_earlier_start(modules):
 
 
 def test_without_lookahead_need_plan_stays_on_next_slot(modules):
-    # Room already 19.5 °C: the 17:00 slot needs only 30 min, so the 16:00
-    # slot (no heating needed) is followed by an ordinary 16:30 start.
+    # Room already 19.5 °C: the 17:00 slot needs only 33 min (30 min × 1.10
+    # safety factor), so the 16:00 slot (no heating needed) is followed by an
+    # ordinary 16:27 start.
     set_now(modules, at(12, 30))
     _hass, store, timer = build(modules, EVENING, room=19.5)
     zone = store.async_get_zone("bedroom")
@@ -102,7 +102,7 @@ def test_without_lookahead_need_plan_stays_on_next_slot(modules):
     slot, slot_dt, start, _lead, _ret = timer._plan_preheat(
         zone, at(12, 30), next_slot, next_dt, False
     )
-    assert (slot.time, start) == ("17:00", at(16, 30))
+    assert (slot.time, start) == ("17:00", at(16, 27))
 
 
 def test_slots_beyond_the_lead_cap_window_are_not_considered(modules):
@@ -178,9 +178,9 @@ def test_temperature_change_rearms_timer_when_none_was_set(modules):
             lambda *_a, **_k: (lambda: None)
         )
 
-    # 18 → 20 °C at 1 °C/h = 120 min before 17:00.
-    assert armed == [at(15)]
-    assert timer.preheat_dt == at(15)
+    # 18 → 20 °C at 1 °C/h × 1.10 safety = 132 min before 17:00.
+    assert armed == [at(14, 48)]
+    assert timer.preheat_dt == at(14, 48)
     assert timer.preheat_slot.time == "17:00"
 
 
@@ -248,11 +248,11 @@ def test_holiday_return_targets_home_at_return_time(modules):
     slot, transition, is_return = timer._effective_next(zone, at(6))
 
     assert (slot.time, slot.preset, transition, is_return) == ("16:00", "home", at(16), True)
-    # 12 → 20 °C at 1 °C/h, uncapped with the 15 % Holiday margin: 552 min.
+    # 12 → 20 °C at 1 °C/h, uncapped, with the shared 10 % safety margin: 528 min.
     plan = timer._plan_preheat(zone, at(6), slot, transition, True)
     assert plan[0].preset == "home"
     assert plan[1] == at(16)
-    assert plan[3] == 552
+    assert plan[3] == 528
 
 
 def test_return_target_is_held_until_next_slot_across_a_reload(modules):
