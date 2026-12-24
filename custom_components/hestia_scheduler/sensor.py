@@ -10,8 +10,13 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorStateClass,
+)
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -33,9 +38,29 @@ from .const import (
     EVENT_ZONE_UPDATED,
     EVENT_PREHEAT_UPDATE,
     EVENT_HOLIDAY_UPDATED,
+    EVENT_THERMAL_UPDATED,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _zone_device_info(zone_id: str, zone_name: str) -> dict:
+    return {
+        "identifiers": {(DOMAIN, zone_id)},
+        "name": f"Hestia {zone_name}",
+        "manufacturer": "Hestia Scheduler",
+        "model": "Heating Zone",
+    }
+
+
+def _zone_entities(hass: HomeAssistant, zone) -> list[SensorEntity]:
+    return [
+        HestiaZoneSensor(hass, zone.zone_id, zone.name),
+        HestiaPreHeatSensor(hass, zone.zone_id, zone.name),
+        HestiaNextPreHeatSensor(hass, zone.zone_id, zone.name),
+        HestiaBaseHeatRateSensor(hass, zone.zone_id, zone.name),
+        HestiaLossFactorSensor(hass, zone.zone_id, zone.name),
+    ]
 
 
 def _holiday_attributes(engine, zone_id: str) -> dict:
@@ -59,10 +84,9 @@ async def async_setup_entry(
     if store is None:
         return
 
-    entities: list[HestiaZoneSensor | HestiaPreHeatSensor] = []
+    entities: list[SensorEntity] = []
     for zone in store.async_get_all_zones():
-        entities.append(HestiaZoneSensor(hass, zone.zone_id, zone.name))
-        entities.append(HestiaPreHeatSensor(hass, zone.zone_id, zone.name))
+        entities.extend(_zone_entities(hass, zone))
 
     async_add_entities(entities, update_before_add=True)
 
@@ -71,10 +95,7 @@ async def async_setup_entry(
         zone = store.async_get_zone(zone_id)
         if zone is None:
             return
-        async_add_entities([
-            HestiaZoneSensor(hass, zone.zone_id, zone.name),
-            HestiaPreHeatSensor(hass, zone.zone_id, zone.name),
-        ])
+        async_add_entities(_zone_entities(hass, zone))
 
     # Disconnect on unload, otherwise every reload (e.g. adding a zone via
     # Options) leaves a stale listener bound to a torn-down platform.
@@ -317,7 +338,9 @@ class HestiaPreHeatSensor(SensorEntity):
             lead_minutes = max(
                 0, round((plan_dt - timer.preheat_dt).total_seconds() / 60)
             )
-        elif resolved_target is not None and current_temp is not None:
+        elif timer.plan_inputs_ready:
+            # Only a plan made with a known room temperature may report "no
+            # pre-heat needed"; at startup the inputs are missing (None).
             lead_minutes = 0
 
         # Compute adjusted heat rate for display
@@ -416,3 +439,143 @@ class HestiaPreHeatSensor(SensorEntity):
         attrs["preset_temp_cache"] = thermal.get_preset_cache(self._zone_id)
 
         self._attr_extra_state_attributes = attrs
+
+
+class _HestiaZoneEventSensor(SensorEntity):
+    """Base for read-only zone sensors refreshed by dispatcher events."""
+
+    _attr_has_entity_name = True
+    _events: tuple[str, ...] = ()
+    _suffix = ""
+    _label = ""
+
+    def __init__(
+        self, hass: HomeAssistant, zone_id: str, zone_name: str
+    ) -> None:
+        self._zone_id = zone_id
+        self._zone_name = zone_name
+        self._attr_unique_id = f"{DOMAIN}_{zone_id}_{self._suffix}"
+        self._attr_name = f"{zone_name} {self._label}"
+
+    @property
+    def device_info(self):
+        return _zone_device_info(self._zone_id, self._zone_name)
+
+    async def async_added_to_hass(self) -> None:
+        for event in self._events:
+            self.async_on_remove(
+                async_dispatcher_connect(self.hass, event, self._on_event)
+            )
+        self._update_state()
+
+    @callback
+    def _on_event(self, zone_id: str) -> None:
+        if zone_id == self._zone_id:
+            self._update_state()
+            self.async_write_ha_state()
+
+    @callback
+    def _update_state(self) -> None:
+        raise NotImplementedError
+
+
+class HestiaNextPreHeatSensor(_HestiaZoneEventSensor):
+    """Timestamp of the next (or currently running) pre-heat start.
+
+    Unknown when no pre-heat is planned, the zone is disabled, or the room
+    temperature needed to plan one is not available yet.
+    """
+
+    _attr_icon = "mdi:radiator"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _events = (
+        EVENT_SCHEDULE_UPDATED,
+        EVENT_TRANSITION_EXECUTED,
+        EVENT_ZONE_UPDATED,
+        EVENT_PREHEAT_UPDATE,
+        EVENT_HOLIDAY_UPDATED,
+    )
+    _suffix = "next_preheat"
+    _label = "next pre-heat"
+
+    @callback
+    def _update_state(self) -> None:
+        data = self.hass.data.get(DOMAIN, {})
+        store = data.get("store")
+        engine = data.get("engine")
+        zone = store.async_get_zone(self._zone_id) if store else None
+        timer = engine.get_zone_timer(self._zone_id) if engine else None
+        info = (
+            timer.get_next_preheat(dt_util.utcnow())
+            if timer is not None and zone is not None and zone.enabled
+            else None
+        )
+        if info is None:
+            self._attr_native_value = None
+            self._attr_extra_state_attributes = {"active": False}
+            return
+
+        slot = info["slot"]
+        self._attr_native_value = info["start"]
+        self._attr_extra_state_attributes = {
+            "active": info["active"],
+            "target_slot_time": slot.time,
+            "target_preset": slot.preset,
+            "target_temperature": slot.temperature,
+            "target_transition": dt_util.as_local(info["target_dt"]).isoformat(),
+            "lead_minutes": info["lead_minutes"],
+            "holiday_return": info["holiday_return"],
+            "resolved_target_temp": timer._resolve_target_temp(slot),
+        }
+
+
+class _HestiaThermalSensor(_HestiaZoneEventSensor):
+    """Read-only view of a learned thermal parameter (stored in .storage)."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _events = (EVENT_ZONE_UPDATED, EVENT_THERMAL_UPDATED)
+
+    def _zone(self):
+        store = self.hass.data.get(DOMAIN, {}).get("store")
+        return store.async_get_zone(self._zone_id) if store else None
+
+
+class HestiaBaseHeatRateSensor(_HestiaThermalSensor):
+    """Learned heat-up rate at the reference outside temperature."""
+
+    _attr_icon = "mdi:thermometer-chevron-up"
+    _attr_native_unit_of_measurement = "°C/h"
+    _suffix = "base_heat_rate"
+    _label = "base heat rate"
+
+    @callback
+    def _update_state(self) -> None:
+        zone = self._zone()
+        if zone is None:
+            self._attr_native_value = None
+            self._attr_extra_state_attributes = {}
+            return
+        history = zone.thermal.history
+        last = history[-1] if history else None
+        self._attr_native_value = round(zone.thermal.base_heat_rate, 4)
+        self._attr_extra_state_attributes = {
+            "history_count": len(history),
+            "last_event_at": last.timestamp if last else None,
+            "last_event_completed": last.completed if last else None,
+        }
+
+
+class HestiaLossFactorSensor(_HestiaThermalSensor):
+    """Learned fractional heat-rate loss per °C below the reference."""
+
+    _attr_icon = "mdi:snowflake-thermometer"
+    _suffix = "loss_factor"
+    _label = "loss factor"
+
+    @callback
+    def _update_state(self) -> None:
+        zone = self._zone()
+        self._attr_native_value = (
+            round(zone.thermal.loss_factor, 5) if zone is not None else None
+        )

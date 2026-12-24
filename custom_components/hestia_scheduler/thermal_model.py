@@ -26,6 +26,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import homeassistant.util.dt as dt_util
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import (
     DEFAULT_HEAT_RATE_UNDERFLOOR,
@@ -33,6 +34,7 @@ from .const import (
     DEFAULT_REF_OUTSIDE_TEMP,
     DEFAULT_MIN_LEAD_MINUTES,
     DEFAULT_MAX_LEAD_MINUTES,
+    EVENT_THERMAL_UPDATED,
     THERMAL_EMA_ALPHA,
 )
 
@@ -238,6 +240,7 @@ class ThermalModel:
             preset_temperatures=params.preset_temperatures,
         )
         self.store.async_update_thermal_params(zone_id, updated_thermal)
+        async_dispatcher_send(self.hass, EVENT_THERMAL_UPDATED, zone_id)
         _LOGGER.info(
             "Zone %s thermal model updated (%s): rate %.3f→%.3f C/hr, "
             "loss %.4f→%.4f (observed %.3f C/hr, alpha=%.2f, %d events)",
@@ -279,6 +282,7 @@ class ThermalModel:
         self.store.async_update_thermal_params(
             zone_id, replace(zone.thermal, base_heat_rate=new_rate)
         )
+        async_dispatcher_send(self.hass, EVENT_THERMAL_UPDATED, zone_id)
         return old_rate, new_rate, correction
 
     @classmethod

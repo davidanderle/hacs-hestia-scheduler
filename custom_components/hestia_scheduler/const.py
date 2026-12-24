@@ -60,6 +60,7 @@ EVENT_TRANSITION_EXECUTED = "hestia_scheduler_transition_executed"
 EVENT_PREHEAT_UPDATE = "hestia_scheduler_preheat_update"
 EVENT_STARTED = "hestia_scheduler_started"
 EVENT_HOLIDAY_UPDATED = "hestia_scheduler_holiday_updated"
+EVENT_THERMAL_UPDATED = "hestia_scheduler_thermal_updated"
 
 # -------------------------------------------------------------------
 # Config / Options keys

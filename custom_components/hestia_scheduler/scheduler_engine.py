@@ -227,6 +227,16 @@ class ZoneTimer:
         self.preheat_slot: "ScheduleSlot | None" = None
         self.preheat_target_dt: datetime | None = None
         self.preheat_is_holiday_return: bool = False
+        # The pre-heat that actually started, kept until it is reset so the
+        # next pre-heat sensor does not jump to the following plan mid-cycle.
+        self.preheat_started_at: datetime | None = None
+        self.preheat_running_slot: "ScheduleSlot | None" = None
+        self.preheat_running_target_dt: datetime | None = None
+        self.preheat_running_is_holiday_return: bool = False
+        # True once the last plan was made with a known room temperature and
+        # a resolvable target; until then a missing plan means "unknown",
+        # not "no pre-heat needed".
+        self.plan_inputs_ready: bool = False
 
     def _holiday_window(self) -> tuple[datetime, datetime] | None:
         holiday = self.store.holiday
@@ -565,15 +575,21 @@ class ZoneTimer:
         best = None
         horizon = first_dt + timedelta(minutes=DEFAULT_MAX_LEAD_MINUTES)
         current_known = self.thermal.get_current_temp(self.zone_id) is not None
-        for index, (slot, slot_dt, is_return) in enumerate(
-            self._iter_transitions(
-                zone, first_slot, first_dt, first_is_holiday_return, horizon
+        self.plan_inputs_ready = (
+            current_known and self._resolve_target_temp(first_slot) is not None
+        )
+        if not current_known:
+            # At startup the climate entity may not report a room temperature
+            # yet.  Planning with a guessed lead would arm a bogus pre-heat;
+            # _on_temp_state_change re-plans once a temperature arrives.
+            _LOGGER.debug(
+                "Zone %s: room temperature unknown, pre-heat not planned yet",
+                self.zone_id,
             )
+            return None
+        for slot, slot_dt, is_return in self._iter_transitions(
+            zone, first_slot, first_dt, first_is_holiday_return, horizon
         ):
-            if index > 0 and not current_known:
-                # Without a room temperature the minimum-lead fallback would
-                # make every later slot look like a pre-heat candidate.
-                break
             lead = self._calc_lead_minutes(slot, holiday_return=is_return)
             if lead <= 0:
                 continue
@@ -687,6 +703,12 @@ class ZoneTimer:
         self._preheat_marker_day = PYTHON_WEEKDAY_MAP[
             dt_util.as_local(next_dt).weekday()
         ]
+        self.preheat_started_at = self._preheat_start_time
+        self.preheat_running_slot = next_slot
+        self.preheat_running_target_dt = next_dt
+        self.preheat_running_is_holiday_return = (
+            self.preheat_is_holiday_return and next_dt == self.preheat_target_dt
+        )
 
         self._write_preheat_marker(
             reached_temp=current_temp,
@@ -1100,6 +1122,51 @@ class ZoneTimer:
         self._preheat_marker_day = None
         self._preheat_slot = None
         self.preheating = False
+        self.preheat_started_at = None
+        self.preheat_running_slot = None
+        self.preheat_running_target_dt = None
+        self.preheat_running_is_holiday_return = False
+
+    def get_next_preheat(self, now: datetime) -> dict | None:
+        """Return the pre-heat the next pre-heat sensor should show.
+
+        A started pre-heat is reported (active) from its actual start until
+        its target slot begins; afterwards the next planned start is shown.
+        """
+        if (
+            self.preheat_started_at is not None
+            and self.preheat_running_slot is not None
+            and self.preheat_running_target_dt is not None
+            and now < self.preheat_running_target_dt
+        ):
+            start = self.preheat_started_at
+            slot = self.preheat_running_slot
+            target_dt = self.preheat_running_target_dt
+            holiday_return = self.preheat_running_is_holiday_return
+            active = True
+        elif (
+            self.preheat_dt is not None
+            and self.preheat_slot is not None
+            and self.preheat_target_dt is not None
+            and self.preheat_target_dt > now
+        ):
+            start = self.preheat_dt
+            slot = self.preheat_slot
+            target_dt = self.preheat_target_dt
+            holiday_return = self.preheat_is_holiday_return
+            active = False
+        else:
+            return None
+        return {
+            "start": start,
+            "active": active,
+            "slot": slot,
+            "target_dt": target_dt,
+            "lead_minutes": max(
+                0, round((target_dt - start).total_seconds() / 60)
+            ),
+            "holiday_return": holiday_return,
+        }
 
     def _clear_preheat_sample(self) -> None:
         """Clear the learning sample but retain the target-slot boundary."""
@@ -1316,6 +1383,14 @@ class ZoneTimer:
         if zone is None:
             return
 
+        if not self.plan_inputs_ready:
+            # First usable report after startup: the preset cache was seeded
+            # before the thermostat exposed its preset temperatures.
+            self.thermal.update_preset_cache(self.zone_id)
+
+        before = (
+            self.plan_inputs_ready, self.preheat_dt, self.preheat_target_dt
+        )
         plan = self._plan_preheat(
             zone, now, self.next_slot, self.next_transition_dt,
             self.next_is_holiday_return,
@@ -1323,6 +1398,7 @@ class ZoneTimer:
         if plan is None:
             self._set_preheat_plan(None)
             self._cancel_preheat_timer()
+            self._dispatch_plan_change(before)
             return
 
         p_slot, p_dt, p_start, p_lead, _p_ret = plan
@@ -1346,6 +1422,29 @@ class ZoneTimer:
             # plan said no pre-heat was needed) or the start moved by more
             # than a minute; smaller moves are ignored to avoid timer churn.
             self._arm_preheat_timer(p_slot, p_dt, p_start)
+        self._dispatch_plan_change(before)
+
+    def _dispatch_plan_change(
+        self, before: tuple[bool, datetime | None, datetime | None]
+    ) -> None:
+        """Notify sensors when a temperature-driven re-plan changed the plan.
+
+        Sub-minute start drifts are not sent: every dispatch also makes the
+        card reload its zones.
+        """
+        was_ready, old_start, old_target = before
+        changed = (
+            was_ready != self.plan_inputs_ready
+            or old_target != self.preheat_target_dt
+            or (old_start is None) != (self.preheat_dt is None)
+            or (
+                old_start is not None
+                and self.preheat_dt is not None
+                and abs((self.preheat_dt - old_start).total_seconds()) > 60
+            )
+        )
+        if changed:
+            async_dispatcher_send(self.hass, EVENT_PREHEAT_UPDATE, self.zone_id)
 
     def _check_target_reached(self) -> None:
         """During pre-heating, check if the room reached the target temp.
