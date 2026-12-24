@@ -188,6 +188,12 @@ The card provides a visual weekly overview of your heating schedule, inspired by
 - **Pre-heat gradient** — When the learning thermostat decides to start heating early, a **gradient overlay** blends from the current slot's colour into the next slot's colour. This visually shows the pre-heat window. A small 🔥 fire icon anchored at the bottom marks the exact minute pre-heating began. Per-zone, per-weekday markers are persisted by Home Assistant, so the same bands survive restarts and appear on every dashboard. Slot preset icons remain visible above the gradient.
 - **Hover cursor** — Moving the mouse over the weekly grid shows a vertical cursor with a time label, making it easy to read exact times.
 
+### Time zone
+
+Schedule slot times are wall-clock times of the **Home Assistant server** (`Settings → System → General → Time zone`). The card therefore uses the server time zone for everything it shows or computes: today's row, the current-time needle, the preset icons in the tabs, pre-heat band positions, Holiday mode affected segments, the Holiday banner times and the Holiday date/time picker. This applies whatever the viewing device's time zone is, and regardless of the HA user-profile "Time zone: local / server" option. When your phone is in another time zone (e.g. a London server viewed from Budapest), a small label such as `(Europe/London)` appears next to the picker and the banner times as a reminder that these are server times.
+
+The Holiday picker value is a server wall-clock time. On **Holiday** / **Update** it is sent as ISO 8601 with the server's UTC offset (e.g. `2026-12-24T18:00:00+00:00`). A time that does not exist on a spring-forward day (01:30 on the last Sunday of March in London) is moved forward by the gap (02:30 BST); an ambiguous time on the autumn changeover day uses its first occurrence (BST).
+
 ### Editing a schedule
 
 Click on any day row to open the **day editor popup**:
@@ -301,7 +307,11 @@ When pre-heating is active or predicted, the card shows a **gradient overlay** b
 
 The markers live in `.storage/hestia_scheduler.storage` and are returned in the same nested shape by the coordinator API and pre-heat sensor. Existing one-marker-per-weekday storage is migrated automatically. Saving a day's schedule removes markers for deleted slots; copying a schedule therefore prunes the copied-to day in the same way. If a new pre-heat starts while the previous cycle is still learning, the previous cycle is first recorded as incomplete so samples cannot be mixed or lost.
 
-For a pre-heat which begins before midnight for a slot on the next day, the marker belongs to the **target slot's day**. The card draws the gradient as two continuous pieces: the end of the previous day's row and the beginning of the target day's row. Live sensor values replace the persisted marker for the slot currently pre-heating. The card does not use browser `localStorage`, so every dashboard shows the same bands and they survive refreshes and restarts.
+For a pre-heat which begins on an earlier day than its target slot, the marker belongs to the **target slot's day**. The card draws the gradient as continuous pieces from the start day's row to the target day's row (two pieces across midnight; long Holiday-return leads can span more days). The crossing is decided by the start's weekday in the server time zone, not by comparing clock times. Live sensor values replace the persisted marker for the slot currently pre-heating. The card does not use browser `localStorage`, so every dashboard shows the same bands and they survive refreshes and restarts.
+
+### Startup
+
+After a Home Assistant restart the thermostat may not report a room temperature straight away. No pre-heat is planned while the room temperature is unknown. During that time the pre-heat sensor reports `lead_minutes: null` (not `0`) and the next pre-heat sensor is `unknown`. When the climate entity first reports a valid `current_temperature`, the preset temperature cache is refreshed and the zone is re-planned. Any pending pre-heat timer is replaced, never duplicated. Scheduled slots still apply on time; only the pre-heat waits for the temperature.
 
 ---
 
@@ -573,7 +583,17 @@ Each zone has a weekly schedule. Each day is a list of time slots. A slot holds 
 
 ## Sensor Entities
 
-The integration creates two sensor entities per zone, visible under **Settings → Integrations → Hestia Scheduler**:
+The integration creates these sensor entities per zone, all on the zone's device under **Settings → Integrations → Hestia Scheduler**:
+
+| Entity | Unique ID suffix | State | Notes |
+|--------|------------------|-------|-------|
+| `sensor.hestia_<zone>_schedule` | `schedule` | Active preset / temperature | See below |
+| `sensor.hestia_<zone>_pre_heat` | `preheat` | `preheating` / `scheduled` / `idle` | Used by the card; see below |
+| `sensor.hestia_<zone>_next_pre_heat` | `next_preheat` | Timestamp of the next pre-heat start | `device_class: timestamp` |
+| `sensor.hestia_<zone>_base_heat_rate` | `base_heat_rate` | Learned base heat rate (°C/h) | Diagnostic, `state_class: measurement` |
+| `sensor.hestia_<zone>_loss_factor` | `loss_factor` | Learned loss factor (unitless) | Diagnostic, `state_class: measurement` |
+
+Unique IDs are `hestia_scheduler_<zone_id>_<suffix>`; `rename_zone` migrates all of them.
 
 ### Schedule sensor (`sensor.hestia_<zone>_schedule`)
 
@@ -594,7 +614,7 @@ The integration creates two sensor entities per zone, visible under **Settings �
 | `outside_temp` | Current outside temperature |
 | `base_heat_rate_c_hr` | Learned base heat rate (°C/hr) |
 | `adjusted_heat_rate_c_hr` | Heat rate adjusted for current outside temp |
-| `lead_minutes` | Estimated pre-heat lead time |
+| `lead_minutes` | Estimated pre-heat lead time (`null` while the room temperature is not known yet) |
 | `preheat_start_local` | When pre-heating will start (or did start) |
 | `preheat_target_day` / `preheat_target_slot_time` | Weekday and slot currently being pre-heated |
 | `resolved_target_temp` | Target temperature for the next slot |
@@ -602,6 +622,23 @@ The integration creates two sensor entities per zone, visible under **Settings �
 | `preset_temp_cache` | Learned preset → temperature mappings |
 | `loss_factor` | Current learned outside-temperature correction factor |
 | `preheat_markers` | Persisted markers keyed by weekday, then target slot time |
+
+### Next pre-heat sensor (`sensor.hestia_<zone>_next_pre_heat`)
+
+The state is the planned pre-heat start (from the look-ahead plan). While a pre-heat runs, the state stays at that pre-heat's actual start until its target slot begins, with `active: true`; it then moves to the next planned start. If learning continues after a missed target, that does not count as running. The state is `unknown` when no pre-heat is planned or needed, when the zone is disabled, or while the room temperature is not known yet.
+
+| Attribute | Description |
+|-----------|-------------|
+| `active` | `true` while the shown pre-heat is running |
+| `target_slot_time` / `target_preset` / `target_temperature` | The slot the pre-heat aims for |
+| `target_transition` | ISO time of that slot's transition |
+| `lead_minutes` | Minutes between the pre-heat start and the target transition |
+| `holiday_return` | `true` when heating for a Holiday mode return |
+| `resolved_target_temp` | Target temperature, with presets resolved |
+
+### Learning sensors (`sensor.hestia_<zone>_base_heat_rate`, `sensor.hestia_<zone>_loss_factor`)
+
+These are read-only diagnostic views of the learned thermal parameters. They update after learning, after a shortfall correction, and after the `set_thermal_parameters`, `reset_thermal_parameters` and `clear_heat_history` services. The values remain stored in `.storage/hestia_scheduler.storage`; to change them, use the services. The base heat rate sensor also has `history_count`, `last_event_at` and `last_event_completed`.
 
 ---
 
