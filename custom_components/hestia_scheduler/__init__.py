@@ -493,7 +493,9 @@ async def _async_rename_zone(hass: HomeAssistant, old_id: str, new_id: str) -> N
     # 2. Entity / device registries, so the sensors keep their entity_ids,
     #    history and customisations instead of being recreated.
     ent_reg = er.async_get(hass)
-    for suffix in ("schedule", "preheat"):
+    for suffix in (
+        "schedule", "preheat", "next_preheat", "base_heat_rate", "loss_factor",
+    ):
         entity_id = ent_reg.async_get_entity_id(
             "sensor", DOMAIN, f"{DOMAIN}_{old_id}_{suffix}"
         )
