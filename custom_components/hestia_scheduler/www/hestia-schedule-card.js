@@ -32,42 +32,169 @@ function minutesToTime(m) {
   const min = m % 60;
   return `${String(h).padStart(2,"0")}:${String(min).padStart(2,"0")}`;
 }
-function todayWeekday() {
-  return {0:"sun",1:"mon",2:"tue",3:"wed",4:"thu",5:"fri",6:"sat"}[new Date().getDay()];
+// ---- Server time ----
+// Slot times are server wall-clock times, so every "now", weekday and
+// date shown or computed by the card uses the Home Assistant server's time
+// zone, never the viewing device's (nor the user-profile time zone option).
+
+let SERVER_TZ;
+const PARTS_FORMATTERS = new Map();
+const SHORT_WEEKDAYS = {Mon:"mon", Tue:"tue", Wed:"wed", Thu:"thu", Fri:"fri", Sat:"sat", Sun:"sun"};
+const pad2 = v => String(v).padStart(2, "0");
+
+function setServerTimeZone(tz) {
+  if (!tz || tz === SERVER_TZ) return;
+  try {
+    new Intl.DateTimeFormat("en-US", {timeZone: tz});
+    SERVER_TZ = tz;
+  } catch {
+    console.warn(`Hestia Scheduler: unknown server time zone ${tz}, using the browser's`);
+  }
 }
+
+function browserTimeZone() {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return undefined; }
+}
+
+// "(Europe/London)" when the viewer is in another time zone, else "".
+function serverTzLabel() {
+  return SERVER_TZ && SERVER_TZ !== browserTimeZone() ? `(${SERVER_TZ})` : "";
+}
+
+// Robust timestamp parsing (iOS Safari rejects "YYYY-MM-DD HH:MM", >3
+// fractional digits and "+0000" offsets).  Returns a Date or null.
+function parseTimestamp(value) {
+  if (value instanceof Date) return isNaN(value.getTime()) ? null : value;
+  if (typeof value === "number") { const d = new Date(value); return isNaN(d.getTime()) ? null : d; }
+  if (typeof value !== "string" || !value.trim()) return null;
+  const s = value.trim()
+    .replace(/^(\d{4}-\d{2}-\d{2})[ ]+(?=\d)/, "$1T")
+    .replace(/(\.\d{3})\d+/, "$1")
+    .replace(/([+-]\d{2})(\d{2})$/, "$1:$2");
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+// {year, month, day, weekday ("mon".."sun"), hour, minute, second} of an
+// instant in the server time zone.
+function serverParts(instant = new Date()) {
+  const d = parseTimestamp(instant);
+  if (!d) return null;
+  const key = SERVER_TZ ?? "";
+  let fmt = PARTS_FORMATTERS.get(key);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: SERVER_TZ, hourCycle: "h23", weekday: "short",
+      year: "numeric", month: "numeric", day: "numeric",
+      hour: "numeric", minute: "numeric", second: "numeric",
+    });
+    PARTS_FORMATTERS.set(key, fmt);
+  }
+  const p = {};
+  for (const part of fmt.formatToParts(d)) p[part.type] = part.value;
+  return {
+    year: Number(p.year), month: Number(p.month), day: Number(p.day),
+    weekday: SHORT_WEEKDAYS[p.weekday],
+    hour: Number(p.hour) % 24, minute: Number(p.minute), second: Number(p.second),
+  };
+}
+
+function serverMinutesNow() {
+  const p = serverParts();
+  return p.hour * 60 + p.minute;
+}
+
+// Server UTC offset in minutes at an instant (e.g. 60 during BST).
+function serverOffsetMinutes(instant) {
+  const p = serverParts(instant);
+  const wall = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  return Math.round((wall - Math.floor(instant.getTime() / 1000) * 1000) / 60000);
+}
+
+// Calendar date arithmetic without any time zone: returns {year, month, day}.
+function addDays(year, month, day, days) {
+  const d = new Date(Date.UTC(year, month - 1, day + days));
+  return {year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate()};
+}
+
+// Absolute instant of a server wall-clock time; `minutes` may exceed 1440.
+// DST gap (e.g. 01:30 on the last Sunday of March in London): shifted
+// forward by the gap (→ 02:30 BST).  DST overlap (01:30 on the last Sunday
+// of October): the first occurrence (BST) is used.
+function serverWallToInstant(year, month, day, minutes) {
+  const wall = Date.UTC(year, month - 1, day, 0, minutes);
+  const hour = 3600000;
+  const before = serverOffsetMinutes(new Date(wall - 24 * hour));
+  const after = serverOffsetMinutes(new Date(wall + 24 * hour));
+  const target = new Date(wall);
+  const matches = [...new Set([before, after])]
+    .map(offset => new Date(wall - offset * 60000))
+    .filter(candidate => {
+      const p = serverParts(candidate);
+      return p.year === target.getUTCFullYear() && p.month === target.getUTCMonth() + 1 &&
+        p.day === target.getUTCDate() && p.hour === target.getUTCHours() &&
+        p.minute === target.getUTCMinutes();
+    })
+    .sort((a, b) => a - b);
+  return matches[0] ?? new Date(wall - before * 60000);
+}
+
+// ISO 8601 with the server's UTC offset, e.g. "2026-03-29T02:30:00+01:00".
+function formatServerIso(instant) {
+  const p = serverParts(instant);
+  const offset = serverOffsetMinutes(instant);
+  const sign = offset < 0 ? "-" : "+";
+  const abs = Math.abs(offset);
+  return `${p.year}-${pad2(p.month)}-${pad2(p.day)}T${pad2(p.hour)}:${pad2(p.minute)}:${pad2(p.second)}` +
+    `${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
+}
+
+function todayWeekday() {
+  return serverParts().weekday;
+}
+// Server calendar date ({year, month, day}) of `day` in the current week.
 function dateForWeekday(day) {
-  const now = new Date();
-  const mondayOffset = (now.getDay() + 6) % 7;
-  const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - mondayOffset);
-  return new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + WEEKDAYS.indexOf(day));
+  const now = serverParts();
+  return addDays(now.year, now.month, now.day, WEEKDAYS.indexOf(day) - WEEKDAYS.indexOf(now.weekday));
 }
 function holidayAffectsSegment(day, startMinutes, endMinutes, holiday) {
   if (!holiday?.active || !holiday?.affected || !holiday.set_at || !holiday.until) return false;
   const base = dateForWeekday(day);
-  const start = new Date(base);
-  start.setMinutes(startMinutes);
-  const end = new Date(base);
-  end.setMinutes(endMinutes);
-  const holidayStart = new Date(holiday.set_at);
-  const holidayEnd = new Date(holiday.until);
-  return !isNaN(holidayStart) && !isNaN(holidayEnd) && start < holidayEnd && end > holidayStart;
+  const start = serverWallToInstant(base.year, base.month, base.day, startMinutes);
+  const end = serverWallToInstant(base.year, base.month, base.day, endMinutes);
+  const holidayStart = parseTimestamp(holiday.set_at);
+  const holidayEnd = parseTimestamp(holiday.until);
+  return !!holidayStart && !!holidayEnd && start < holidayEnd && end > holidayStart;
 }
 function formatHolidayDateTime(value) {
-  const d = new Date(value);
-  if (isNaN(d)) return value ?? "";
+  const d = parseTimestamp(value);
+  if (!d) return value ?? "";
   return new Intl.DateTimeFormat(undefined, {
+    timeZone: SERVER_TZ,
     weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit",
   }).format(d);
 }
+// datetime-local value in SERVER wall-clock time: `value`, or tomorrow 18:00.
 function dateTimeLocalValue(value) {
-  const d = value ? new Date(value) : new Date();
-  if (!value) {
-    d.setDate(d.getDate() + 1);
-    d.setHours(18, 0, 0, 0);
+  let date, hour, minute;
+  if (value) {
+    const p = serverParts(value);
+    if (!p) return "";
+    date = p; hour = p.hour; minute = p.minute;
+  } else {
+    const now = serverParts();
+    date = addDays(now.year, now.month, now.day, 1);
+    hour = 18; minute = 0;
   }
-  if (Number.isNaN(d.getTime())) return "";
-  const pad = v => String(v).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${date.year}-${pad2(date.month)}-${pad2(date.day)}T${pad2(hour)}:${pad2(minute)}`;
+}
+// datetime-local value (server wall-clock time) → ISO 8601 with offset.
+function serverInputToIso(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?$/.exec(value ?? "");
+  if (!m) return null;
+  const [year, month, day, hour, minute] = m.slice(1).map(Number);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) return null;
+  return formatServerIso(serverWallToInstant(year, month, day, hour * 60 + minute));
 }
 function lerp(v, lo, hi, oLo, oHi) {
   return oLo + ((v - lo) / (hi - lo)) * (oHi - oLo);
@@ -105,12 +232,32 @@ function buildSegments(slots) {
   });
 }
 
+// The part of a pre-heat band (server start weekday/minutes → target slot)
+// drawn on `rowDay`.  A band may span several days (long Holiday-return
+// leads); the crossing is decided by weekday, not by start > target time.
+// Fractions locate the piece within the whole band for colour blending.
+function preheatPiece(startDay, startMins, targetDay, targetMins, rowDay) {
+  const startIdx = WEEKDAYS.indexOf(startDay);
+  const daySpan = (WEEKDAYS.indexOf(targetDay) - startIdx + 7) % 7;
+  const total = daySpan * TOTAL_MINS + targetMins - startMins;
+  if (startIdx < 0 || total <= 0) return null;
+  const rowOffset = (WEEKDAYS.indexOf(rowDay) - startIdx + 7) % 7;
+  if (rowOffset > daySpan) return null;
+  const startMinutes = rowOffset === 0 ? startMins : 0;
+  const endMinutes = rowOffset === daySpan ? targetMins : TOTAL_MINS;
+  const before = rowOffset * TOTAL_MINS - startMins;
+  return {
+    startMinutes, endMinutes, showFire: rowOffset === 0,
+    fromFraction: (before + startMinutes) / total,
+    toFraction: (before + endMinutes) / total,
+  };
+}
+
 function activePresetNow(zone) {
   const day = todayWeekday();
   const slots = zone.days?.[day] ?? [];
   if (!WEEKDAYS.some(d => (zone.days?.[d] ?? []).length)) return null;
-  const now = new Date();
-  const nowMins = now.getHours() * 60 + now.getMinutes();
+  const nowMins = serverMinutesNow();
   const sorted = [...slots].sort((a, b) => timeToMinutes(a.time) - timeToMinutes(b.time));
   let active = null;
   for (const s of sorted) {
@@ -178,8 +325,7 @@ class HestiaScheduleDayRow extends HTMLElement {
     this._nowTimer = setInterval(() => {
       const el = this.querySelector(".now-needle");
       if (!el) return;
-      const now = new Date();
-      el.style.left = ((now.getHours()*60 + now.getMinutes()) / TOTAL_MINS * 100).toFixed(2) + "%";
+      el.style.left = (serverMinutesNow() / TOTAL_MINS * 100).toFixed(2) + "%";
     }, 60000);
   }
 
@@ -264,8 +410,7 @@ class HestiaScheduleDayRow extends HTMLElement {
 
     let timeIndicator = "";
     if (this._isToday) {
-      const now = new Date();
-      const nowPct = ((now.getHours() * 60 + now.getMinutes()) / TOTAL_MINS * 100).toFixed(2);
+      const nowPct = (serverMinutesNow() / TOTAL_MINS * 100).toFixed(2);
       const fireIcon = this._heatingOn
         ? `<div style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);line-height:0;filter:drop-shadow(0 0 2px rgba(0,0,0,.8)) drop-shadow(0 0 4px rgba(0,0,0,.4));"><ha-icon icon="mdi:fire" style="--mdc-icon-size:16px;color:var(--error-color,#ef5350);"></ha-icon></div>`
         : "";
@@ -497,6 +642,7 @@ class HestiaScheduleCard extends HTMLElement {
   set hass(hass) {
     const first = !this._hass;
     this._hass = hass;
+    setServerTimeZone(hass?.config?.time_zone);
     if (first) { this._loadZones(); this._subscribe(); }
     else if (this._zones) this._refreshTodayRow();
   }
@@ -555,6 +701,11 @@ class HestiaScheduleCard extends HTMLElement {
     const zone = zones.find(z => z.zone_id === this._activeZoneId) ?? zones[0];
     const holiday = zone?.holiday;
     const today = todayWeekday();
+    this._renderedToday = today;
+    const tzLabel = serverTzLabel();
+    const tzLabelHtml = tzLabel
+      ? ` <span title="Times are in the Home Assistant server's time zone" style="font-size:.85em;color:var(--secondary-text-color);font-weight:400;">${tzLabel}</span>`
+      : "";
     const multiZone = zones.length > 1;
 
     const tabsHtml = zones.map(z => {
@@ -604,7 +755,7 @@ class HestiaScheduleCard extends HTMLElement {
     const holidayBanner = holiday?.active
       ? `<div style="margin:4px 16px 6px;padding:8px 10px;border-radius:8px;background:rgba(156,39,176,.14);border:1px solid rgba(206,147,216,.45);display:flex;align-items:center;gap:8px;font-size:.82em;">
           <ha-icon icon="mdi:palm-tree" style="--mdc-icon-size:18px;color:#CE93D8;"></ha-icon>
-          <span style="flex:1;"><strong>Holiday until ${formatHolidayDateTime(holiday.until)}</strong>${holiday.return_preheat_start ? ` · return pre-heat from ~${formatHolidayDateTime(holiday.return_preheat_start)}` : ""}</span>
+          <span style="flex:1;"><strong>Holiday until ${formatHolidayDateTime(holiday.until)}</strong>${holiday.return_preheat_start ? ` · return pre-heat from ~${formatHolidayDateTime(holiday.return_preheat_start)}` : ""}${tzLabelHtml}</span>
           <button id="holiday-cancel" style="padding:3px 10px;border:1px solid var(--divider-color,#555);border-radius:6px;background:none;color:var(--primary-text-color);cursor:pointer;">Cancel</button>
         </div>` : "";
 
@@ -624,7 +775,7 @@ class HestiaScheduleCard extends HTMLElement {
     const holidayUntilValue = dateTimeLocalValue(holiday?.active ? holiday.until : null);
     const holidaySetControl = zone
       ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
-          <input id="holiday-until" type="datetime-local" value="${holidayUntilValue}" aria-label="Holiday return date and time" style="padding:4px 6px;border-radius:6px;border:1px solid var(--divider-color,#555);background:var(--card-background-color,#1c1c1c);color:var(--primary-text-color);font-size:.78em;">
+          <input id="holiday-until" type="datetime-local" value="${holidayUntilValue}" aria-label="Holiday return date and time${tzLabel ? ` ${tzLabel}` : ""}" style="padding:4px 6px;border-radius:6px;border:1px solid var(--divider-color,#555);background:var(--card-background-color,#1c1c1c);color:var(--primary-text-color);font-size:.78em;">${tzLabel ? `<span title="Times are in the Home Assistant server's time zone" style="font-size:.7em;color:var(--secondary-text-color);">${tzLabel}</span>` : ""}
           <button id="holiday-apply" style="display:inline-flex;align-items:center;gap:4px;padding:4px 10px;border:none;border-radius:6px;background:var(--primary-color,#03a9f4);color:#fff;cursor:pointer;font-size:.78em;"><ha-icon icon="mdi:palm-tree" style="--mdc-icon-size:16px;"></ha-icon>${holiday?.active ? "Update" : "Holiday"}</button>
           <span id="holiday-error" role="alert" style="width:100%;text-align:right;color:var(--error-color,#ef5350);font-size:.7em;min-height:1em;"></span>
         </div>` : "";
@@ -672,6 +823,8 @@ class HestiaScheduleCard extends HTMLElement {
     const zone = zones.find(z => z.zone_id === this._activeZoneId) ?? zones[0];
     if (!zone) return;
     const today = todayWeekday();
+    // Server midnight passed: the highlighted row, needle and tab icons move.
+    if (today !== this._renderedToday) { this._render(); return; }
     const row = this.querySelector(`hestia-day-row[data-day="${today}"]`);
     if (!row) return;
     row.preheat = this._buildPreheatInfos(zone, today);
@@ -707,13 +860,9 @@ class HestiaScheduleCard extends HTMLElement {
   }
 
   _buildPreheatGradient(zone, targetDay, rowDay, marker, isLive) {
-    let startMins;
-    try {
-      const d = new Date(marker.start_time);
-      if (isNaN(d.getTime())) return null;
-      startMins = d.getHours() * 60 + d.getMinutes();
-    } catch {}
-    if (startMins === undefined) return null;
+    const start = serverParts(marker.start_time);
+    if (!start) return null;
+    const startMins = start.hour * 60 + start.minute;
 
     const nextSlotMins = timeToMinutes(marker.target_slot_time);
     const targetSlots = [...(zone.days[targetDay] ?? [])]
@@ -721,45 +870,17 @@ class HestiaScheduleCard extends HTMLElement {
     const nxtSlot = targetSlots.find(slot => timeToMinutes(slot.time) === nextSlotMins);
     if (!nxtSlot) return null;
 
-    const crossesMidnight = startMins > nextSlotMins;
-    const targetIdx = WEEKDAYS.indexOf(targetDay);
-    const startDay = crossesMidnight
-      ? WEEKDAYS[(targetIdx - 1 + 7) % 7]
-      : targetDay;
-    let pieceStart, pieceEnd, showFire;
-    if (rowDay === targetDay) {
-      pieceStart = crossesMidnight ? 0 : startMins;
-      pieceEnd = nextSlotMins;
-      showFire = !crossesMidnight;
-    } else if (
-      crossesMidnight &&
-      rowDay === WEEKDAYS[(targetIdx - 1 + 7) % 7]
-    ) {
-      pieceStart = startMins;
-      pieceEnd = TOTAL_MINS;
-      showFire = true;
-    } else {
-      return null;
-    }
+    const piece = preheatPiece(start.weekday, startMins, targetDay, nextSlotMins, rowDay);
+    if (!piece) return null;
 
-    const curSlot = this._activeSlotAt(zone, startDay, startMins) ?? nxtSlot;
-    const fromColor = slotColor(curSlot, zone.preset_temperatures);
-    const toColor = slotColor(nxtSlot, zone.preset_temperatures);
-    let pieceFrom = fromColor;
-    let pieceTo = toColor;
-    if (crossesMidnight) {
-      const total = (TOTAL_MINS - startMins) + nextSlotMins;
-      const fraction = total > 0 ? (TOTAL_MINS - startMins) / total : 0.5;
-      const fromTemp = resolveTemp(curSlot, zone.preset_temperatures);
-      const toTemp = resolveTemp(nxtSlot, zone.preset_temperatures);
-      const boundary = tempColor(fromTemp + (toTemp - fromTemp) * fraction);
-      if (rowDay === targetDay) pieceFrom = boundary;
-      else pieceTo = boundary;
-    }
+    const curSlot = this._activeSlotAt(zone, start.weekday, startMins) ?? nxtSlot;
+    const fromTemp = resolveTemp(curSlot, zone.preset_temperatures);
+    const toTemp = resolveTemp(nxtSlot, zone.preset_temperatures);
+    const colorAt = fraction => tempColor(fromTemp + (toTemp - fromTemp) * fraction);
     return {
       active: true, isLive,
-      startMinutes: pieceStart, endMinutes: pieceEnd, showFire,
-      currentSlotColor: pieceFrom, nextSlotColor: pieceTo,
+      startMinutes: piece.startMinutes, endMinutes: piece.endMinutes, showFire: piece.showFire,
+      currentSlotColor: colorAt(piece.fromFraction), nextSlotColor: colorAt(piece.toFraction),
       targetDay, targetSlotTime: marker.target_slot_time,
     };
   }
@@ -829,10 +950,11 @@ class HestiaScheduleCard extends HTMLElement {
     this.querySelector("#holiday-apply")?.addEventListener("click", async () => {
       const value = this.querySelector("#holiday-until")?.value;
       if (!value) { this._setHolidayError("Choose a return date and time."); return; }
-      const until = new Date(value);
-      if (isNaN(until.getTime())) { this._setHolidayError("The return date/time is invalid."); return; }
+      // The picker shows server wall-clock time; never parse it with new Date().
+      const until = serverInputToIso(value);
+      if (!until) { this._setHolidayError("The return date/time is invalid."); return; }
       this._setHolidayError();
-      try { await this._ws("set_holiday", {until: until.toISOString()}); }
+      try { await this._ws("set_holiday", {until}); }
       catch (err) { this._setHolidayError(err?.message || "Could not set Holiday mode."); }
     });
     this.querySelector("#holiday-cancel")?.addEventListener("click", async () => {
