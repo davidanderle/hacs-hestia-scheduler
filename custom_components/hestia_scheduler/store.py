@@ -1,15 +1,19 @@
 """Persistent storage for Hestia Scheduler.
 
-All data is stored via HA's Store class which writes to .storage/hestia_scheduler.storage.
-This directory is automatically included in HA native backups (full and partial).
+Holds what the user and the thermal model produce at runtime: schedules, learned
+parameters, Holiday mode and the card's pre-heat bands.  What a zone *is* (its
+name, climate entity and outside sensor) belongs to its config entry and is only
+mirrored here in memory.
+
+Written to .storage/hestia_scheduler.storage, which HA backups include.
 """
 from __future__ import annotations
 
 import logging
 from collections import OrderedDict
 from dataclasses import dataclass, field, asdict, replace
-from datetime import datetime
-from typing import Any, MutableMapping, cast
+from datetime import datetime, timedelta
+from typing import Any, cast
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.storage import Store
@@ -20,6 +24,7 @@ from .const import (
     STORAGE_KEY,
     STORAGE_VERSION,
     SAVE_DELAY,
+    HISTORY_RETENTION_DAYS,
     WEEKDAYS,
     DEFAULT_HEAT_RATE_UNDERFLOOR,
     DEFAULT_LOSS_FACTOR,
@@ -29,7 +34,6 @@ from .const import (
     ATTR_OUTSIDE_TEMP_ENTITY,
     ATTR_ENABLED,
     ATTR_DAYS,
-    ATTR_SLOTS,
     ATTR_TIME,
     ATTR_TEMPERATURE,
     ATTR_PRESET,
@@ -196,7 +200,6 @@ class ZoneThermalParams:
     """Per-zone thermal model parameters."""
     base_heat_rate: float = DEFAULT_HEAT_RATE_UNDERFLOOR   # C/hr at REF_OUTSIDE_TEMP
     loss_factor: float = DEFAULT_LOSS_FACTOR
-    outside_temp_entity: str | None = None
     history: list[HeatUpEvent] = field(default_factory=list)
     preset_temperatures: dict[str, float] = field(default_factory=dict)
 
@@ -204,7 +207,6 @@ class ZoneThermalParams:
         return {
             ATTR_BASE_HEAT_RATE: self.base_heat_rate,
             ATTR_LOSS_FACTOR: self.loss_factor,
-            ATTR_OUTSIDE_TEMP_ENTITY: self.outside_temp_entity,
             ATTR_HEAT_HISTORY: [e.to_dict() for e in self.history],
             ATTR_PRESET_TEMPERATURES: self.preset_temperatures,
         }
@@ -217,7 +219,6 @@ class ZoneThermalParams:
         return cls(
             base_heat_rate=data.get(ATTR_BASE_HEAT_RATE, DEFAULT_HEAT_RATE_UNDERFLOOR),
             loss_factor=data.get(ATTR_LOSS_FACTOR, DEFAULT_LOSS_FACTOR),
-            outside_temp_entity=data.get(ATTR_OUTSIDE_TEMP_ENTITY),
             history=history,
             preset_temperatures=data.get(ATTR_PRESET_TEMPERATURES, {}),
         )
@@ -225,10 +226,13 @@ class ZoneThermalParams:
 
 @dataclass
 class ZoneConfig:
-    """Configuration for a heating zone."""
+    """A heating zone."""
     zone_id: str
-    name: str
-    climate_entity: str
+    # Mirrored from the zone's config entry (async_claim_zone), never persisted.
+    name: str = ""
+    climate_entity: str = ""
+    outside_temp_entity: str | None = None
+    # Persisted
     enabled: bool = True
     days: dict[str, list[ScheduleSlot]] = field(default_factory=dict)
     thermal: ZoneThermalParams = field(default_factory=ZoneThermalParams)
@@ -253,8 +257,6 @@ class ZoneConfig:
     def to_dict(self) -> dict:
         return {
             ATTR_ZONE_ID: self.zone_id,
-            ATTR_ZONE_NAME: self.name,
-            ATTR_CLIMATE_ENTITY: self.climate_entity,
             ATTR_ENABLED: self.enabled,
             ATTR_DAYS: {
                 day: [slot.to_dict() for slot in slots]
@@ -301,8 +303,6 @@ class ZoneConfig:
 
         zone = cls(
             zone_id=data[ATTR_ZONE_ID],
-            name=data[ATTR_ZONE_NAME],
-            climate_entity=data[ATTR_CLIMATE_ENTITY],
             enabled=data.get(ATTR_ENABLED, True),
             days=days,
             thermal=thermal,
@@ -315,43 +315,75 @@ class ZoneConfig:
                 )
             ),
         )
-        zone.prune_preheat_markers()
+        zone.prune_slot_history()
         return zone
 
-    def prune_preheat_markers(self, day: str | None = None) -> bool:
-        """Drop markers which no longer have a corresponding schedule slot."""
-        changed = False
-        days = (day,) if day is not None else tuple(WEEKDAYS)
+    def prune_slot_history(self) -> None:
+        """Drop pre-heat markers and overrides whose schedule slot is gone."""
+        times = {day: {slot.time for slot in slots} for day, slots in self.days.items()}
         markers = {
-            marker_day: dict(day_markers)
-            for marker_day, day_markers in self.preheat_markers.items()
+            day: {t: m for t, m in day_markers.items() if t in times.get(day, ())}
+            for day, day_markers in self.preheat_markers.items()
         }
-        for marker_day in days:
-            valid_times = {slot.time for slot in self.days.get(marker_day, [])}
-            existing = markers.get(marker_day, {})
-            kept = {
-                slot_time: marker
-                for slot_time, marker in existing.items()
-                if slot_time in valid_times
+        self.preheat_markers = {day: kept for day, kept in markers.items() if kept}
+        self.slot_overrides = {
+            key: info
+            for key, info in self.slot_overrides.items()
+            if key.partition(":")[2] in times.get(key.partition(":")[0], ())
+        }
+
+    def without_expired_history(self, now: datetime) -> "ZoneConfig":
+        """Return this zone without history older than a rolling week.
+
+        Pre-heat bands expire a week after the pre-heat *started*, so a band
+        vanishes when the time of day it covers comes round again, and is not
+        mistaken for a pre-heat that is running now.  Returns ``self`` when
+        nothing has expired.
+        """
+        markers = {
+            day: {
+                t: m for t, m in day_markers.items()
+                if not _history_expired(m.start_time, now)
             }
-            if kept != existing:
-                changed = True
-            if kept:
-                markers[marker_day] = kept
-            else:
-                markers.pop(marker_day, None)
-        if changed:
-            self.preheat_markers = markers
-        return changed
+            for day, day_markers in self.preheat_markers.items()
+        }
+        markers = {day: kept for day, kept in markers.items() if kept}
+        overrides = {
+            key: info for key, info in self.slot_overrides.items()
+            if not _history_expired(info.get("at"), now)
+        }
+        if markers == self.preheat_markers and overrides == self.slot_overrides:
+            return self
+        return replace(self, preheat_markers=markers, slot_overrides=overrides)
 
 
-def _normalise_slots(slots: list[dict]) -> list[dict]:
+def _history_expired(timestamp: str | None, now: datetime) -> bool:
+    """Return whether ``timestamp`` is a week or more ago (server wall-clock days)."""
+    then = dt_util.parse_datetime(timestamp) if timestamp else None
+    if then is None:
+        return True
+    expiry = dt_util.as_local(then) + timedelta(days=HISTORY_RETENTION_DAYS)
+    return dt_util.as_utc(expiry) <= now
+
+
+def normalise_zone_id(value: str) -> str:
+    """Return ``value`` as a zone ID.  Raises ValueError if it cannot be one."""
+    zone_id = value.strip().lower().replace(" ", "_")
+    # The ID is a level in the MQTT topics (hestia/scheduler/<id>/...).
+    if not zone_id or any(char in zone_id for char in "/+#"):
+        raise ValueError(
+            f"Invalid zone ID {zone_id!r}: must not be empty or contain '/', '+' or '#'"
+        )
+    return zone_id
+
+
+def _normalise_slots(slots: list[dict]) -> list[ScheduleSlot]:
     """Validate, normalise ("7:5" -> "07:05") and sort a day's slots.
 
     Raises ValueError on malformed input so the WebSocket/service caller gets
     an error instead of a schedule that later crashes the engine.
     """
-    out: list[dict] = []
+    out: list[ScheduleSlot] = []
     seen: set[str] = set()
     for raw in slots:
         if not isinstance(raw, dict):
@@ -378,22 +410,9 @@ def _normalise_slots(slots: list[dict]) -> list[dict]:
             if temp != temp:  # NaN
                 raise ValueError(f"Invalid temperature in {raw!r}")
             slot[ATTR_TEMPERATURE] = temp
-        ScheduleSlot.from_dict(slot)  # raises on preset/temperature conflicts
-        out.append(slot)
-    out.sort(key=lambda s: s[ATTR_TIME])
+        out.append(ScheduleSlot.from_dict(slot))  # raises on preset/temperature conflicts
+    out.sort(key=lambda s: s.time)
     return out
-
-
-# ---------------------------------------------------------------------------
-# Migratable HA Store
-# ---------------------------------------------------------------------------
-
-class _MigratableStore(Store):
-    async def _async_migrate_func(
-        self, old_major_version: int, old_minor_version: int, data: dict
-    ) -> dict:
-        """Migrate storage schema across versions."""
-        return data
 
 
 # ---------------------------------------------------------------------------
@@ -405,10 +424,14 @@ class ScheduleStorage:
 
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
-        self.zones: MutableMapping[str, ZoneConfig] = OrderedDict()
+        self.zones: OrderedDict[str, ZoneConfig] = OrderedDict()
+        # Zones that still have to be moved into a config entry of their own:
+        # zone_id -> {name, climate_entity, outside_temp_entity}.  Persisted
+        # with the zone until then, so an interrupted migration can resume.
+        self._legacy: dict[str, dict] = {}
         self.shutdown_time: str | None = None
         self.holiday: HolidayConfig | None = None
-        self._store = _MigratableStore(hass, STORAGE_VERSION, STORAGE_KEY)
+        self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
 
     async def async_load(self) -> None:
         """Load data from .storage/ into memory."""
@@ -419,10 +442,22 @@ class ScheduleStorage:
         if data is not None:
             for zone_data in data.get(ATTR_ZONES, []):
                 try:
-                    zone = ZoneConfig.from_dict(zone_data)
+                    zone = ZoneConfig.from_dict(zone_data).without_expired_history(
+                        dt_util.utcnow()
+                    )
                     zones[zone.zone_id] = zone
-                    if zone_data.get(ATTR_PREHEAT_MARKERS, {}) != zone.to_dict().get(
-                        ATTR_PREHEAT_MARKERS, {}
+                    if zone_data.get(ATTR_CLIMATE_ENTITY):
+                        self._legacy[zone.zone_id] = {
+                            ATTR_ZONE_NAME: zone_data.get(ATTR_ZONE_NAME) or zone.zone_id,
+                            ATTR_CLIMATE_ENTITY: zone_data[ATTR_CLIMATE_ENTITY],
+                            ATTR_OUTSIDE_TEMP_ENTITY: zone_data.get(
+                                ATTR_THERMAL, {}
+                            ).get(ATTR_OUTSIDE_TEMP_ENTITY),
+                        }
+                    saved = zone.to_dict()
+                    if any(
+                        zone_data.get(key, {}) != saved[key]
+                        for key in (ATTR_PREHEAT_MARKERS, ATTR_SLOT_OVERRIDES)
                     ):
                         storage_changed = True
                 except Exception as err:
@@ -438,8 +473,8 @@ class ScheduleStorage:
 
         self.zones = zones
         if storage_changed:
-            # Persist legacy-marker migration and pruning without making the
-            # user wait for a later schedule edit.
+            # Persist marker migration and pruning without waiting for a later
+            # schedule edit.
             self.async_schedule_save()
         _LOGGER.debug("Loaded %d zones from storage", len(self.zones))
 
@@ -453,7 +488,10 @@ class ScheduleStorage:
     @callback
     def _data_to_save(self) -> dict:
         data: dict[str, Any] = {
-            ATTR_ZONES: [z.to_dict() for z in self.zones.values()],
+            ATTR_ZONES: [
+                {**zone.to_dict(), **self._legacy.get(zone.zone_id, {})}
+                for zone in self.zones.values()
+            ],
         }
         if self.shutdown_time:
             data[ATTR_SHUTDOWN_TIME] = self.shutdown_time
@@ -464,6 +502,7 @@ class ScheduleStorage:
     async def async_delete(self) -> None:
         _LOGGER.info("Removing all Hestia Scheduler data")
         self.zones = OrderedDict()
+        self._legacy = {}
         self.holiday = None
         await self._store.async_remove()
 
@@ -480,30 +519,71 @@ class ScheduleStorage:
         return list(self.zones.values())
 
     @callback
-    def async_create_zone(self, data: dict) -> ZoneConfig:
-        zone_id = data[ATTR_ZONE_ID]
-        if zone_id in self.zones:
-            raise ValueError(f"Zone {zone_id!r} already exists")
-        zone = ZoneConfig.from_dict(data)
-        self.zones[zone_id] = zone
+    def async_claim_zone(
+        self,
+        zone_id: str,
+        *,
+        name: str,
+        climate_entity: str,
+        outside_temp_entity: str | None,
+        base_heat_rate: float = DEFAULT_HEAT_RATE_UNDERFLOOR,
+    ) -> ZoneConfig:
+        """Attach a config entry's settings to its zone, creating it if new.
+
+        ``base_heat_rate`` only seeds the model of a new zone.
+        """
+        zone = self.zones.get(zone_id) or ZoneConfig(
+            zone_id=zone_id,
+            thermal=ZoneThermalParams(base_heat_rate=base_heat_rate),
+        )
+        zone = self.zones[zone_id] = replace(
+            zone,
+            name=name,
+            climate_entity=climate_entity,
+            outside_temp_entity=outside_temp_entity,
+        )
+        self._legacy.pop(zone_id, None)
+        self.async_schedule_save()
+        return zone
+
+    @property
+    def legacy_zones(self) -> dict[str, dict]:
+        """Zones waiting for their own config entry, with its settings."""
+        return dict(self._legacy)
+
+    @callback
+    def async_add_legacy_zone(self, conf: dict) -> None:
+        """Queue a zone from a version 1 config entry, unless already queued."""
+        zone_id = conf[ATTR_ZONE_ID]
+        if zone_id in self._legacy:
+            return
+        if zone_id not in self.zones:
+            self.zones[zone_id] = ZoneConfig(
+                zone_id=zone_id,
+                thermal=ZoneThermalParams(
+                    base_heat_rate=conf.get(
+                        ATTR_BASE_HEAT_RATE, DEFAULT_HEAT_RATE_UNDERFLOOR
+                    )
+                ),
+            )
+        self._legacy[zone_id] = {
+            ATTR_ZONE_NAME: conf.get(ATTR_ZONE_NAME) or zone_id,
+            ATTR_CLIMATE_ENTITY: conf[ATTR_CLIMATE_ENTITY],
+            ATTR_OUTSIDE_TEMP_ENTITY: conf.get(ATTR_OUTSIDE_TEMP_ENTITY) or None,
+        }
+        self.async_schedule_save()
+
+    @callback
+    def async_set_zone_enabled(self, zone_id: str, enabled: bool) -> ZoneConfig:
+        zone = self.zones[zone_id] = replace(self.zones[zone_id], enabled=enabled)
         self.async_schedule_save()
         return zone
 
     @callback
-    def async_update_zone(self, zone_id: str, changes: dict) -> ZoneConfig:
-        zone = self.zones[zone_id]
-        updated = ZoneConfig.from_dict({**zone.to_dict(), **changes})
-        self.zones[zone_id] = updated
-        self.async_schedule_save()
-        return updated
-
-    @callback
     def async_update_zone_schedule(self, zone_id: str, day: str, slots: list[dict]) -> ZoneConfig:
         zone = self.zones[zone_id]
-        zone_dict = zone.to_dict()
-        zone_dict[ATTR_DAYS][day] = _normalise_slots(slots)
-        updated = ZoneConfig.from_dict(zone_dict)
-        updated.prune_preheat_markers(day)
+        updated = replace(zone, days={**zone.days, day: _normalise_slots(slots)})
+        updated.prune_slot_history()
         self.zones[zone_id] = updated
         self.async_schedule_save()
         return updated
@@ -540,10 +620,7 @@ class ScheduleStorage:
             (new_zone_id, renamed) if zid == zone_id else (zid, zone)
             for zid, zone in self.zones.items()
         ]
-        # Mutate in place so anything holding a reference to the mapping
-        # keeps seeing the current zones; rebuilding also keeps zone order.
-        self.zones.clear()
-        self.zones.update(items)
+        self.zones = OrderedDict(items)  # rebuilt to keep the zone order
         self.async_schedule_save()
         return renamed
 
@@ -552,6 +629,7 @@ class ScheduleStorage:
         if zone_id not in self.zones:
             return False
         del self.zones[zone_id]
+        self._legacy.pop(zone_id, None)
         self.async_schedule_save()
         return True
 
@@ -624,6 +702,19 @@ class ScheduleStorage:
         markers.setdefault(day, {})[marker.target_slot_time] = marker
         self.zones[zone_id] = replace(zone, preheat_markers=markers)
         self.async_schedule_save()
+
+    @callback
+    def async_purge_expired(self, now: datetime) -> list[str]:
+        """Drop history older than a rolling week; return the zones changed."""
+        changed = []
+        for zone_id, zone in self.zones.items():
+            kept = zone.without_expired_history(now)
+            if kept is not zone:
+                self.zones[zone_id] = kept
+                changed.append(zone_id)
+        if changed:
+            self.async_schedule_save()
+        return changed
 
     # ------------------------------------------------------------------
     # Slot override tracking (skipped / rolled-back occurrences)

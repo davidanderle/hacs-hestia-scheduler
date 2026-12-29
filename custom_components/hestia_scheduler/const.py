@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 DOMAIN = "hestia_scheduler"
-VERSION = "1.2.0"
 
 # -------------------------------------------------------------------
 # Storage
@@ -10,21 +9,12 @@ VERSION = "1.2.0"
 STORAGE_KEY = "hestia_scheduler.storage"
 STORAGE_VERSION = 1
 SAVE_DELAY = 10  # seconds before persisting changes
+HISTORY_RETENTION_DAYS = 7  # pre-heat bands and skipped-slot marks on the card
 
 # -------------------------------------------------------------------
 # Days
 # -------------------------------------------------------------------
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-WEEKDAY_LABELS = {
-    "mon": "Monday",
-    "tue": "Tuesday",
-    "wed": "Wednesday",
-    "thu": "Thursday",
-    "fri": "Friday",
-    "sat": "Saturday",
-    "sun": "Sunday",
-}
-
 # Python weekday() index -> schedule key
 PYTHON_WEEKDAY_MAP = {
     0: "mon",
@@ -37,46 +27,27 @@ PYTHON_WEEKDAY_MAP = {
 }
 
 # -------------------------------------------------------------------
-# Preset modes (matching HASmartThermostat)
+# Presets
 # -------------------------------------------------------------------
-PRESET_HOME = "home"
-PRESET_AWAY = "away"
-PRESET_ECO = "eco"
-PRESET_SLEEP = "sleep"
-PRESET_BOOST = "boost"
-PRESET_COMFORT = "comfort"
 PRESET_NONE = "none"
-
-VALID_PRESETS = [PRESET_HOME, PRESET_AWAY, PRESET_ECO, PRESET_SLEEP, PRESET_BOOST, PRESET_COMFORT]
-
-# -------------------------------------------------------------------
-# Dispatcher events (internal HA bus)
-# -------------------------------------------------------------------
-EVENT_ZONE_CREATED = "hestia_scheduler_zone_created"
-EVENT_ZONE_UPDATED = "hestia_scheduler_zone_updated"
-EVENT_ZONE_REMOVED = "hestia_scheduler_zone_removed"
-EVENT_SCHEDULE_UPDATED = "hestia_scheduler_schedule_updated"
-EVENT_TRANSITION_EXECUTED = "hestia_scheduler_transition_executed"
-EVENT_PREHEAT_UPDATE = "hestia_scheduler_preheat_update"
-EVENT_STARTED = "hestia_scheduler_started"
-EVENT_HOLIDAY_UPDATED = "hestia_scheduler_holiday_updated"
-EVENT_THERMAL_UPDATED = "hestia_scheduler_thermal_updated"
+# Used only while the climate entity does not publish its own preset_modes.
+FALLBACK_PRESETS = ["home", "away", "eco", "sleep", "boost", "comfort"]
 
 # -------------------------------------------------------------------
-# Config / Options keys
+# Dispatcher
 # -------------------------------------------------------------------
-CONF_ZONE_ID = "zone_id"
-CONF_ZONE_NAME = "zone_name"
-CONF_CLIMATE_ENTITY = "climate_entity"
-CONF_OUTSIDE_TEMP_ENTITY = "outside_temp_entity"
-CONF_INITIAL_HEAT_RATE = "initial_heat_rate"
-CONF_ZONES = "zones"
+# Sent with a zone_id whenever the card should reload its zones.
+SIGNAL_ZONES_UPDATED = f"{DOMAIN}_zones_updated"
+
+# -------------------------------------------------------------------
+# Config entries
+# -------------------------------------------------------------------
+CONF_ZONES = "zones"  # version 1 only: every zone in a single entry
 
 # -------------------------------------------------------------------
 # Thermal model
 # -------------------------------------------------------------------
 DEFAULT_HEAT_RATE_UNDERFLOOR = 0.5   # C/hr (underfloor heating, slow)
-DEFAULT_HEAT_RATE_RADIATOR = 1.0     # C/hr (thermaskirt / radiator, faster)
 DEFAULT_LOSS_FACTOR = 0.03           # fraction reduction per degree C outside below ref
 REF_OUTSIDE_TEMP = 10.0              # C, outside temperature at which base_heat_rate applies
 DEFAULT_MIN_LEAD_MINUTES = 5         # never pre-heat less than 5 minutes early
@@ -92,7 +63,6 @@ PREHEAT_TARGET_TOLERANCE = 0.3       # °C — treat target as reached when with
 # Preemption defaults
 # -------------------------------------------------------------------
 DEFAULT_PREEMPT_LEAD_MINUTES = 15
-DEFAULT_ROLLBACK_WINDOW_FRACTION = 0.5  # rollback expires halfway to next slot
 
 # -------------------------------------------------------------------
 # MQTT topics
@@ -130,7 +100,6 @@ ATTR_CLIMATE_ENTITY = "climate_entity"
 ATTR_OUTSIDE_TEMP_ENTITY = "outside_temp_entity"
 ATTR_ENABLED = "enabled"
 ATTR_DAYS = "days"
-ATTR_SLOTS = "slots"
 ATTR_TIME = "time"
 ATTR_TEMPERATURE = "temperature"
 ATTR_PRESET = "preset"
@@ -146,12 +115,6 @@ ATTR_ZONES = "zones"
 
 # Preset temperature mapping (learned / user-configured)
 ATTR_PRESET_TEMPERATURES = "preset_temperatures"
-
-# Rollback state keys
-ATTR_ROLLBACK_AVAILABLE = "rollback_available"
-ATTR_ROLLBACK_EXPIRES = "rollback_expires"
-ATTR_PREVIOUS_TEMP = "previous_temp"
-ATTR_PREVIOUS_PRESET = "previous_preset"
 
 # Slot override tracking (skipped/rolled-back occurrences)
 # Key: "day:HH:MM", value: {"at": ISO timestamp, "restored_preset": str|None, "restored_temp": float|None}

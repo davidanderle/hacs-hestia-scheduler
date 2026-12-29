@@ -33,12 +33,12 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import homeassistant.util.dt as dt_util
-from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import (
     DEFAULT_MAX_LEAD_MINUTES,
     DEFAULT_MIN_LEAD_MINUTES,
-    EVENT_THERMAL_UPDATED,
+    FALLBACK_PRESETS,
+    PRESET_NONE,
     PREHEAT_SAFETY_FACTOR,
     REF_OUTSIDE_TEMP,
     THERMAL_EMA_ALPHA,
@@ -133,9 +133,9 @@ class ThermalModel:
     def get_outside_temp(self, zone_id: str) -> float | None:
         """Read current outside temperature from the configured sensor entity."""
         zone = self.store.async_get_zone(zone_id)
-        if zone is None or not zone.thermal.outside_temp_entity:
+        if zone is None or not zone.outside_temp_entity:
             return None
-        state = self.hass.states.get(zone.thermal.outside_temp_entity)
+        state = self.hass.states.get(zone.outside_temp_entity)
         if state is None:
             return None
         try:
@@ -220,7 +220,6 @@ class ThermalModel:
             zone_id,
             replace(params, base_heat_rate=new_rate, loss_factor=new_loss),
         )
-        async_dispatcher_send(self.hass, EVENT_THERMAL_UPDATED, zone_id)
         _LOGGER.info(
             "Zone %s thermal model updated: rate %.3f→%.3f C/hr, loss %.4f→%.4f%s "
             "(observed %.3f C/hr, alpha=%.2f, %d events)",
@@ -301,43 +300,56 @@ class ThermalModel:
     # Preset temperature resolution
     # ------------------------------------------------------------------
 
+    def preset_modes(self, zone_id: str) -> list[str]:
+        """Return the presets the zone's climate entity supports."""
+        zone = self.store.async_get_zone(zone_id)
+        state = self.hass.states.get(zone.climate_entity) if zone else None
+        modes = state.attributes.get("preset_modes") if state else None
+        if not modes:
+            return list(FALLBACK_PRESETS)
+        return [mode for mode in modes if mode != PRESET_NONE]
+
+    def validate_preset(self, zone_id: str, preset: str | None) -> None:
+        """Raise ValueError if the climate entity would refuse ``preset``."""
+        modes = self.preset_modes(zone_id)
+        if preset is not None and preset not in modes:
+            raise ValueError(
+                f"Preset {preset!r} is not supported by the thermostat of zone "
+                f"{zone_id!r} (available: {', '.join(modes) or 'none'})"
+            )
+
     def update_preset_cache(self, zone_id: str) -> None:
-        """Seed the runtime cache from stored preset_temperatures and live
-        climate entity state.  Call on startup and after schedule reloads."""
+        """Refresh the runtime cache from stored preset_temperatures and the
+        live climate entity state."""
         zone = self.store.async_get_zone(zone_id)
         if zone is None:
             return
 
-        # 1. Load persisted preset→temp mappings (learned from previous runs)
-        for preset_name, temp in zone.thermal.preset_temperatures.items():
-            self._preset_temp_cache[(zone_id, preset_name)] = temp
+        # 1. Persisted preset→temp mappings (learned from previous runs)
+        temps = dict(zone.thermal.preset_temperatures)
 
-        # 2. Try reading {preset}_temp attrs from the climate entity
         state = self.hass.states.get(zone.climate_entity)
         if state is not None:
             attrs = state.attributes
-            for preset_name in ("home", "away", "eco", "sleep", "boost", "comfort"):
-                val = attrs.get(f"{preset_name}_temp")
-                if val is None:
-                    val = attrs.get(f"{preset_name}_temperature")
-                if val is not None:
-                    try:
-                        self._preset_temp_cache[(zone_id, preset_name)] = float(val)
-                    except (ValueError, TypeError):
-                        pass
 
-            # 3. Map currently active preset to its target temperature
+            # 2. The active preset's target temperature
             preset = attrs.get("preset_mode")
             target = attrs.get("temperature")
-            if preset and preset != "none" and target is not None:
-                try:
-                    self._preset_temp_cache[(zone_id, preset)] = float(target)
-                except (ValueError, TypeError):
-                    pass
+            if preset and preset != PRESET_NONE and target is not None:
+                temps[preset] = target
 
-        cached = self.get_preset_cache(zone_id)
-        if cached:
-            _LOGGER.debug("Zone %s: preset temp cache: %s", zone_id, cached)
+            # 3. {preset}_temp attributes, where the entity has them.  They win
+            #    over the active target, which may have been adjusted by hand.
+            for name in self.preset_modes(zone_id):
+                value = attrs.get(f"{name}_temp", attrs.get(f"{name}_temperature"))
+                if value is not None:
+                    temps[name] = value
+
+        for name, value in temps.items():
+            try:
+                self._preset_temp_cache[(zone_id, name)] = float(value)
+            except (ValueError, TypeError):
+                pass
 
     def learn_preset_temp(self, zone_id: str) -> None:
         """Read the climate entity's current preset/temperature and persist

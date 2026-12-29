@@ -17,7 +17,6 @@ const PRESET_MDI = {
   home: "mdi:home", away: "mdi:account-arrow-right", eco: "mdi:leaf",
   sleep: "mdi:bed", boost: "mdi:rocket-launch", comfort: "mdi:white-balance-sunny",
 };
-const VALID_PRESETS = ["home", "away", "eco", "sleep", "boost", "comfort"];
 const TOTAL_MINS = 1440;
 const LABEL_W = 80;
 const MARKER_W = 3;
@@ -212,9 +211,30 @@ function resolveTemp(slot, presetTemperatures = {}) {
 }
 function slotColor(slot, presetTemperatures = {}) { return tempColor(resolveTemp(slot, presetTemperatures)); }
 
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+}
+function presetLabel(preset) {
+  return PRESET_LABELS[preset] ?? preset.charAt(0).toUpperCase() + preset.slice(1).replace(/_/g, " ");
+}
+// <option>s for the presets the zone's thermostat supports.  A selected preset
+// it no longer supports stays listed, so that opening the editor cannot change it.
+function presetOptions(zone, selected) {
+  const modes = zone?.preset_modes ?? [];
+  const all = selected == null || modes.includes(selected) ? modes : [selected, ...modes];
+  return all.map(p =>
+    `<option value="${escapeHtml(p)}"${selected === p ? " selected" : ""}>${escapeHtml(presetLabel(p))}</option>`
+  ).join("");
+}
+// Preset to start from when switching from a direct temperature.
+function defaultPreset(zone, preferred) {
+  const modes = zone?.preset_modes ?? [];
+  return modes.includes(preferred) ? preferred : modes[0] ?? null;
+}
+
 function presetIcon(preset, size, color) {
-  const icon = PRESET_MDI[preset];
-  if (!icon) return "";
+  if (!preset) return "";
+  const icon = PRESET_MDI[preset] ?? "mdi:thermostat";
   return `<ha-icon icon="${icon}" style="--mdc-icon-size:${size}px;color:${color};vertical-align:middle;"></ha-icon>`;
 }
 
@@ -478,10 +498,8 @@ class HestiaScheduleEditor extends HTMLElement {
     const slotsHtml = sorted.map((slot, i) => {
       const isPreset = slot.preset != null;
       const color = slotColor(slot, this._zone.preset_temperatures);
-      const presetOpts = VALID_PRESETS.map(p => {
-        const icon = PRESET_MDI[p];
-        return `<option value="${p}"${slot.preset===p?" selected":""}>${PRESET_LABELS[p]||p}</option>`;
-      }).join("");
+      const presetOpts = presetOptions(this._zone, slot.preset);
+      const canToggle = isPreset || defaultPreset(this._zone, "home") != null;
 
       const valHtml = isPreset
         ? `<div style="display:inline-flex;align-items:center;gap:4px;">${presetIcon(slot.preset,18,"var(--primary-text-color)")}<select data-idx="${i}" data-field="preset" style="${inputStyle}">${presetOpts}</select></div>`
@@ -504,7 +522,7 @@ class HestiaScheduleEditor extends HTMLElement {
           <div style="display:flex;align-items:center;gap:6px;">
             <div style="width:12px;height:12px;border-radius:3px;background:${color};flex-shrink:0;"></div>
             ${valHtml}
-            <button data-idx="${i}" data-action="toggle-type" title="${toggleTitle}" style="font-size:.72em;padding:2px 8px;border:1px solid var(--divider-color,#555);border-radius:12px;cursor:pointer;background:transparent;color:var(--primary-text-color);white-space:nowrap;">→ ${toggleLabel}</button>
+            ${canToggle ? `<button data-idx="${i}" data-action="toggle-type" title="${toggleTitle}" style="font-size:.72em;padding:2px 8px;border:1px solid var(--divider-color,#555);border-radius:12px;cursor:pointer;background:transparent;color:var(--primary-text-color);white-space:nowrap;">→ ${toggleLabel}</button>` : ""}
           </div>
           ${preemptHtml}
           <button data-idx="${i}" data-action="remove" title="Remove slot" style="background:none;border:none;cursor:pointer;color:var(--error-color,#c00);padding:2px;display:flex;align-items:center;justify-content:center;">
@@ -618,7 +636,7 @@ class HestiaScheduleEditor extends HTMLElement {
         preset: null,
         temperature: resolveTemp(s, this._zone?.preset_temperatures),
       };
-      else this._slots[actual] = {...s, temperature: null, preset: "home"};
+      else this._slots[actual] = {...s, temperature: null, preset: defaultPreset(this._zone, "home")};
       this._render();
     }
   }
@@ -761,16 +779,15 @@ class HestiaScheduleCard extends HTMLElement {
 
     const holidayTarget = zone?.holiday_target ?? {preset:"away", temperature:null};
     const holidayIsPreset = holidayTarget.preset != null;
-    const holidayPresetOptions = VALID_PRESETS.map(p =>
-      `<option value="${p}"${holidayTarget.preset===p?" selected":""}>${PRESET_LABELS[p]||p}</option>`
-    ).join("");
+    const holidayPresetOptions = presetOptions(zone, holidayTarget.preset);
+    const holidayCanToggle = holidayIsPreset || defaultPreset(zone, "away") != null;
     const holidayValueControl = holidayIsPreset
       ? `<select id="holiday-target-preset" style="padding:3px 5px;border-radius:5px;border:1px solid var(--divider-color,#555);background:var(--card-background-color,#1c1c1c);color:var(--primary-text-color);">${holidayPresetOptions}</select>`
       : `<input id="holiday-target-temperature" type="number" value="${holidayTarget.temperature ?? 12}" min="5" max="30" step="0.5" style="width:58px;padding:3px 5px;border-radius:5px;border:1px solid var(--divider-color,#555);background:var(--card-background-color,#1c1c1c);color:var(--primary-text-color);">`;
     const holidayControl = zone
       ? `<div style="display:inline-flex;align-items:center;gap:5px;margin-right:auto;font-size:.8em;">
           <span>Holiday mode:</span>${holidayValueControl}
-          <button id="holiday-target-toggle" title="Switch between preset and direct temperature" style="font-size:.9em;padding:2px 7px;border:1px solid var(--divider-color,#555);border-radius:10px;background:none;color:var(--primary-text-color);cursor:pointer;">→ ${holidayIsPreset ? "°C" : "Preset"}</button>
+          ${holidayCanToggle ? `<button id="holiday-target-toggle" title="Switch between preset and direct temperature" style="font-size:.9em;padding:2px 7px;border:1px solid var(--divider-color,#555);border-radius:10px;background:none;color:var(--primary-text-color);cursor:pointer;">→ ${holidayIsPreset ? "°C" : "Preset"}</button>` : ""}
         </div>` : "";
     const holidayUntilValue = dateTimeLocalValue(holiday?.active ? holiday.until : null);
     const holidaySetControl = zone
@@ -827,22 +844,8 @@ class HestiaScheduleCard extends HTMLElement {
     if (today !== this._renderedToday) { this._render(); return; }
     const row = this.querySelector(`hestia-day-row[data-day="${today}"]`);
     if (!row) return;
-    row.preheat = this._buildPreheatInfos(zone, today);
     const climateState = this._hass?.states?.[zone.climate_entity];
     row.heatingOn = climateState?.attributes?.hvac_action === "heating";
-  }
-
-  _findPreheatState(zoneId) {
-    if (!this._hass) return null;
-    // Match on the zone_id attribute: the old substring match on entity_id
-    // made zone "bedroom" pick up "guest_bedroom"'s pre-heat sensor.
-    let fallback = null;
-    for (const [eid, s] of Object.entries(this._hass.states)) {
-      if (!eid.startsWith("sensor.") || s.attributes.preset_temp_cache === undefined) continue;
-      if (s.attributes.zone_id === zoneId) return s;
-      if (s.attributes.zone_id === undefined && !fallback && eid.endsWith(`${zoneId}_pre_heat`)) fallback = s;
-    }
-    return fallback;
   }
 
   _activeSlotAt(zone, day, atMinutes) {
@@ -859,7 +862,7 @@ class HestiaScheduleCard extends HTMLElement {
     return null;
   }
 
-  _buildPreheatGradient(zone, targetDay, rowDay, marker, isLive) {
+  _buildPreheatGradient(zone, targetDay, rowDay, marker) {
     const start = serverParts(marker.start_time);
     if (!start) return null;
     const startMins = start.hour * 60 + start.minute;
@@ -878,51 +881,21 @@ class HestiaScheduleCard extends HTMLElement {
     const toTemp = resolveTemp(nxtSlot, zone.preset_temperatures);
     const colorAt = fraction => tempColor(fromTemp + (toTemp - fromTemp) * fraction);
     return {
-      active: true, isLive,
+      active: true,
       startMinutes: piece.startMinutes, endMinutes: piece.endMinutes, showFire: piece.showFire,
       currentSlotColor: colorAt(piece.fromFraction), nextSlotColor: colorAt(piece.toFraction),
       targetDay, targetSlotTime: marker.target_slot_time,
     };
   }
 
+  // Pre-heat bands to draw on a row.  The markers come from the backend, which
+  // writes one as soon as a pre-heat starts and drops it after a week.
   _buildPreheatInfos(zone, rowDay) {
-    const markers = {};
-    for (const [day, dayMarkers] of Object.entries(zone.preheat_markers ?? {})) {
-      // Also tolerate the old API shape during a rolling integration/card update.
-      const entries = dayMarkers?.start_time
-        ? {[dayMarkers.target_slot_time]: dayMarkers}
-        : dayMarkers;
-      markers[day] = {...(entries ?? {})};
-    }
-
-    const state = this._findPreheatState(zone.zone_id);
-    const attrs = state?.attributes ?? {};
-    if (
-      attrs.preheating === true &&
-      attrs.preheat_target_day && attrs.preheat_target_slot_time &&
-      attrs.preheat_started_at
-    ) {
-      const targetDay = attrs.preheat_target_day;
-      const slotTime = attrs.preheat_target_slot_time;
-      markers[targetDay] = {...(markers[targetDay] ?? {})};
-      markers[targetDay][slotTime] = {
-        start_time: attrs.preheat_started_at,
-        target_slot_time: slotTime,
-        start_temp: attrs.preheat_start_room_temp,
-        reached_temp: attrs.current_room_temp,
-        completed: false,
-        tracking_ended_at: null,
-        _live: true,
-      };
-    }
-
     const gradients = [];
-    for (const [targetDay, dayMarkers] of Object.entries(markers)) {
-      for (const marker of Object.values(dayMarkers)) {
+    for (const [targetDay, dayMarkers] of Object.entries(zone.preheat_markers ?? {})) {
+      for (const marker of Object.values(dayMarkers ?? {})) {
         if (!marker?.start_time || !marker?.target_slot_time) continue;
-        const gradient = this._buildPreheatGradient(
-          zone, targetDay, rowDay, marker, marker._live === true
-        );
+        const gradient = this._buildPreheatGradient(zone, targetDay, rowDay, marker);
         if (gradient) gradients.push(gradient);
       }
     }
@@ -986,7 +959,7 @@ class HestiaScheduleCard extends HTMLElement {
         }));
         return;
       }
-      const request = target.preset != null ? {temperature: presetTemperature} : {preset: "away"};
+      const request = target.preset != null ? {temperature: presetTemperature} : {preset: defaultPreset(activeZone, "away")};
       try {
         await this._ws("set_holiday_target", {zone_id: activeZone.zone_id, ...request});
       } catch {}

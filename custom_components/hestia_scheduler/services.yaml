@@ -28,7 +28,7 @@ set_zone_schedule:
       name: Slots
       description: >
         List of schedule slots. Each slot must have a time (HH:MM) and either
-        a temperature (number) or a preset (home/away/eco/sleep/boost).
+        a temperature (number) or a preset supported by the zone's thermostat.
       required: true
       example: '[{"time": "07:30", "temperature": 20.0}, {"time": "22:00", "preset": "sleep", "preemptable": true}]'
       selector:
@@ -128,13 +128,8 @@ set_zone_holiday_target:
       description: Use this or Temperature, not both.
       selector:
         select:
-          options:
-            - home
-            - away
-            - eco
-            - sleep
-            - boost
-            - comfort
+          custom_value: true
+          options: [home, away, eco, sleep, boost, comfort]
     temperature:
       name: Temperature
       description: Use this or Preset, not both.
@@ -144,7 +139,6 @@ set_zone_holiday_target:
           max: 30
           step: 0.5
           unit_of_measurement: °C
-
 
 set_thermal_parameters:
   name: Set thermal parameters
@@ -208,6 +202,7 @@ set_preset_temperature:
       required: true
       selector:
         select:
+          custom_value: true
           options: [home, away, eco, sleep, boost, comfort]
     temperature:
       name: Temperature
@@ -233,4 +228,5 @@ remove_preset_temperature:
       required: true
       selector:
         select:
+          custom_value: true
           options: [home, away, eco, sleep, boost, comfort]

@@ -51,8 +51,8 @@ def _install_ha_stubs() -> types.ModuleType:
     event = types.ModuleType("homeassistant.helpers.event")
     event.async_track_point_in_time = lambda *_a, **_k: (lambda: None)
     event.async_track_state_change_event = lambda *_a, **_k: (lambda: None)
-    dispatcher = types.ModuleType("homeassistant.helpers.dispatcher")
-    dispatcher.async_dispatcher_send = lambda *_a, **_k: None
+    event.async_track_time_interval = lambda *_a, **_k: (lambda: None)
+    event.async_call_later = lambda *_a, **_k: (lambda: None)
 
     components = types.ModuleType("homeassistant.components")
     climate = types.ModuleType("homeassistant.components.climate")
@@ -70,7 +70,6 @@ def _install_ha_stubs() -> types.ModuleType:
         "homeassistant.helpers": helpers,
         "homeassistant.helpers.storage": storage,
         "homeassistant.helpers.event": event,
-        "homeassistant.helpers.dispatcher": dispatcher,
         "homeassistant.components": components,
         "homeassistant.components.climate": climate,
         "homeassistant.const": ha_const,
@@ -166,14 +165,15 @@ def make_timer(modules, now, *, start=18.0, target=20.0, current=19.0):
     thermal = thermal_module.ThermalModel(hass, store)
     timer = scheduler.ZoneTimer(hass, "bedroom", store, thermal, object())
     target_dt = now
-    timer.preheating = True
-    timer._preheat_start_time = target_dt - timedelta(hours=2)
-    timer._preheat_start_temp = start
-    timer._preheat_outside_temp = 10.0
-    timer._preheat_target_temp = target
-    timer._preheat_target_slot_dt = target_dt
-    timer._preheat_target_slot_time = "17:00"
-    timer._preheat_marker_day = "mon"
+    timer.cycle = scheduler.PreheatCycle(
+        slot=store_module.ScheduleSlot("17:00", temperature=target),
+        slot_dt=target_dt,
+        slot_day="mon",
+        started_at=target_dt - timedelta(hours=2),
+        start_temp=start,
+        outside_temp=10.0,
+        target_temp=target,
+    )
     timer.active_slot = store_module.ScheduleSlot("12:00", temperature=start)
     timer._write_preheat_marker(start, completed=False)
 
@@ -199,7 +199,7 @@ def test_missed_target_continues_past_slot_then_completes(modules):
 
     # A miss no longer changes the model by itself; learning simply continues.
     assert timer.preheating is True
-    assert timer._preheat_start_time is not None
+    assert timer.cycle.sample_open is True
     assert store.async_get_zone("bedroom").thermal.base_heat_rate == pytest.approx(1.0)
 
     reached_at = target_dt + timedelta(minutes=30)
@@ -386,6 +386,51 @@ def test_two_and_three_preheats_on_one_day_keep_separate_markers(modules):
     }
 
 
+def test_target_reached_early_is_recorded_once_and_the_marker_stays_final(modules):
+    target_dt = datetime(2026, 11, 23, 17, 0, tzinfo=timezone.utc)
+    set_now(modules, target_dt - timedelta(minutes=20))
+    _hass, store, _thermal, timer = make_timer(modules, target_dt, current=19.9)
+
+    timer._check_target_reached()
+    timer._check_target_reached()
+
+    assert len(store.async_get_zone("bedroom").thermal.history) == 1
+    # The setpoint is held until the slot begins; aborting it must not reopen
+    # the finished marker.
+    assert timer.preheating is True
+    timer._abort_preheat()
+    assert timer.preheating is False
+    assert store.async_get_zone("bedroom").preheat_markers["mon"]["17:00"].completed
+
+
+def test_history_expires_a_rolling_week_after_the_event(modules):
+    store_module = modules["store"]
+    store = make_store(store_module)
+    # Two pre-heats on Monday the 23rd: 11:00 → 12:00 and 15:30 → 17:00.
+    for slot_time, start in (("12:00", "11:00"), ("17:00", "15:30")):
+        store.async_set_preheat_marker(
+            "bedroom", "mon", _marker(store_module, slot_time, start, completed=True)
+        )
+    store.async_set_slot_override(
+        "bedroom", "mon:21:30",
+        {"at": "2026-11-23T21:30:00+00:00", "restored_preset": "home"},
+    )
+    next_monday = datetime(2026, 11, 30, tzinfo=timezone.utc)
+
+    # Still inside the week: nothing happens and nothing is reported.
+    assert store.async_purge_expired(next_monday + timedelta(hours=10)) == []
+
+    # Each band goes when the clock reaches the point where it started.
+    assert store.async_purge_expired(next_monday + timedelta(hours=11)) == ["bedroom"]
+    assert set(store.async_get_zone("bedroom").preheat_markers["mon"]) == {"17:00"}
+    assert store.async_purge_expired(next_monday + timedelta(hours=16)) == ["bedroom"]
+    zone = store.async_get_zone("bedroom")
+    assert zone.preheat_markers == {}
+    assert set(zone.slot_overrides) == {"mon:21:30"}
+    store.async_purge_expired(next_monday + timedelta(hours=22))
+    assert store.async_get_zone("bedroom").slot_overrides == {}
+
+
 def test_next_week_replaces_only_the_same_slot_marker(modules):
     store_module = modules["store"]
     store = make_store(store_module)
@@ -425,6 +470,20 @@ def test_deleting_a_slot_prunes_only_its_marker(modules):
     }
 
 
+def test_deleting_a_slot_prunes_only_its_override(modules):
+    store = make_store(modules["store"])
+    for key in ("mon:12:00", "mon:17:00", "tue:17:00"):
+        store.async_set_slot_override(
+            "bedroom", key, {"at": "2026-11-23T12:00:00+00:00"}
+        )
+
+    store.async_update_zone_schedule(
+        "bedroom", "mon", [{"time": "12:00", "temperature": 18.0}]
+    )
+
+    assert set(store.async_get_zone("bedroom").slot_overrides) == {"mon:12:00"}
+
+
 def test_legacy_weekday_marker_migrates_to_target_slot_key(modules):
     store_module = modules["store"]
     zone = make_store(store_module).async_get_zone("bedroom")
@@ -447,6 +506,7 @@ def test_legacy_weekday_marker_migrates_to_target_slot_key(modules):
 
 
 def test_async_load_persists_legacy_marker_migration(modules):
+    set_now(modules, datetime(2026, 11, 24, tzinfo=timezone.utc))
     store_module = modules["store"]
     zone_data = make_store(store_module).async_get_zone("bedroom").to_dict()
     zone_data["preheat_markers"] = {
@@ -495,7 +555,9 @@ def test_overlapping_preheat_is_recorded_before_new_one_starts(modules):
     next_slot = modules["store"].ScheduleSlot("21:30", temperature=21.0)
     next_target = datetime(2026, 11, 23, 21, 30, tzinfo=timezone.utc)
 
-    asyncio.run(timer._async_start_preheat(next_slot, next_target))
+    asyncio.run(timer._async_start_preheat(
+        modules["scheduler_engine"].PreheatPlan(next_slot, next_target, overlap_at, 90)
+    ))
 
     zone = store.async_get_zone("bedroom")
     assert len(zone.thermal.history) == 1
@@ -505,7 +567,7 @@ def test_overlapping_preheat_is_recorded_before_new_one_starts(modules):
         == overlap_at.isoformat()
     )
     assert zone.preheat_markers["mon"]["21:30"].tracking_ended_at is None
-    assert timer._preheat_target_slot_time == "21:30"
+    assert timer.cycle.slot.time == "21:30"
     assert timer.preheating is True
 
 
@@ -528,9 +590,10 @@ def test_cross_midnight_marker_is_filed_under_target_day(modules):
     timer = scheduler.ZoneTimer(hass, "bedroom", store, thermal, object())
 
     asyncio.run(
-        timer._async_start_preheat(
-            store_module.ScheduleSlot("06:00", temperature=20.0), target_at
-        )
+        timer._async_start_preheat(scheduler.PreheatPlan(
+            store_module.ScheduleSlot("06:00", temperature=20.0), target_at,
+            start_at, 390,
+        ))
     )
 
     zone = store.async_get_zone("bedroom")

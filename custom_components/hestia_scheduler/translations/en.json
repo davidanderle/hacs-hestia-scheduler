@@ -2,62 +2,61 @@
   "config": {
     "step": {
       "user": {
-        "title": "Hestia Scheduler - First Zone",
-        "description": "Configure your first heating zone. Add more zones via the integration Options after setup.",
+        "title": "Add a heating zone",
+        "description": "Each zone is a separate entry. Add another entry for each further zone.",
         "data": {
-          "zone_id": "Zone ID (e.g. downstairs)",
-          "name": "Zone Name (e.g. Downstairs)",
-          "climate_entity": "Climate Entity (PID thermostat)",
-          "outside_temp_entity": "Outside Temperature Sensor (optional)",
-          "base_heat_rate": "Initial Heat-up Rate (°C/hr)"
+          "name": "Zone name",
+          "zone_id": "Zone ID",
+          "climate_entity": "Climate entity",
+          "outside_temp_entity": "Outside temperature sensor",
+          "base_heat_rate": "Initial heat-up rate (°C/h)"
+        },
+        "data_description": {
+          "zone_id": "Short identifier used in MQTT topics and service calls, e.g. downstairs.",
+          "climate_entity": "The thermostat to schedule.",
+          "outside_temp_entity": "Optional. Makes the pre-heat estimate allow for the weather.",
+          "base_heat_rate": "Starting value only; the real rate is learned. About 0.5 for underfloor heating, 1.0 for radiators."
         }
       }
     },
     "error": {
-      "invalid_zone_id": "Zone ID must not be empty",
+      "invalid_zone_id": "The zone ID must not be empty or contain /, + or #",
       "zone_id_exists": "A zone with this ID already exists"
     },
     "abort": {
-      "single_instance_allowed": "Only one Hestia Scheduler instance is allowed"
+      "already_configured": "This zone is already configured",
+      "already_in_progress": "This zone is already being set up"
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Manage Zones",
-        "description": "Active zones: {zones}",
+        "title": "Zone settings",
+        "description": "To change the zone's name, rename the entry instead.",
         "data": {
-          "action": "Action"
-        }
-      },
-      "add_zone": {
-        "title": "Add Zone",
-        "data": {
-          "zone_id": "Zone ID",
-          "name": "Zone Name",
-          "climate_entity": "Climate Entity",
-          "outside_temp_entity": "Outside Temperature Sensor (optional)",
-          "base_heat_rate": "Initial Heat-up Rate (°C/hr)"
-        }
-      },
-      "remove_zone": {
-        "title": "Remove Zone",
-        "data": {
-          "zone_id": "Zone to remove"
-        }
-      },
-      "edit_outside_temp": {
-        "title": "Edit Outside Temperature Sensor",
-        "data": {
-          "zone_id": "Zone",
-          "outside_temp_entity": "Outside Temperature Sensor"
+          "climate_entity": "Climate entity",
+          "outside_temp_entity": "Outside temperature sensor"
         }
       }
-    },
-    "error": {
-      "invalid_zone_id": "Zone ID must not be empty",
-      "zone_id_exists": "A zone with this ID already exists",
-      "no_zones": "No zones configured yet"
+    }
+  },
+  "entity": {
+    "sensor": {
+      "schedule": {
+        "name": "Schedule"
+      },
+      "preheat": {
+        "name": "Pre-heat"
+      },
+      "next_preheat": {
+        "name": "Next pre-heat"
+      },
+      "base_heat_rate": {
+        "name": "Base heat rate"
+      },
+      "loss_factor": {
+        "name": "Loss factor"
+      }
     }
   },
   "services": {

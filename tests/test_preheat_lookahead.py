@@ -84,10 +84,9 @@ def test_lookahead_picks_warmer_later_slot_with_earlier_start(modules):
 
     plan = timer._plan_preheat(zone, at(12, 30), next_slot, next_dt, False)
 
-    slot, slot_dt, start, lead, is_return = plan
-    assert (slot.time, slot_dt, start, lead, is_return) == (
-        "17:00", at(17), at(13), 240, False,
-    )
+    assert (
+        plan.slot.time, plan.slot_dt, plan.start, plan.lead_minutes, plan.holiday_return
+    ) == ("17:00", at(17), at(13), 240, False)
 
 
 def test_without_lookahead_need_plan_stays_on_next_slot(modules):
@@ -99,10 +98,8 @@ def test_without_lookahead_need_plan_stays_on_next_slot(modules):
     zone = store.async_get_zone("bedroom")
     next_slot, next_dt = modules["scheduler_engine"].find_next_slot(zone, at(12, 30))
 
-    slot, slot_dt, start, _lead, _ret = timer._plan_preheat(
-        zone, at(12, 30), next_slot, next_dt, False
-    )
-    assert (slot.time, start) == ("17:00", at(16, 27))
+    plan = timer._plan_preheat(zone, at(12, 30), next_slot, next_dt, False)
+    assert (plan.slot.time, plan.start) == ("17:00", at(16, 27))
 
 
 def test_slots_beyond_the_lead_cap_window_are_not_considered(modules):
@@ -127,7 +124,7 @@ def test_schedule_next_starts_lookahead_preheat_and_intermediate_slot_keeps_it(m
     asyncio.run(timer._async_schedule_next())
 
     assert timer.preheating is True
-    assert timer._preheat_target_slot_time == "17:00"
+    assert timer.cycle.slot.time == "17:00"
     assert climate_targets(hass) == [20.0]
     assert store.async_get_zone("bedroom").preheat_markers["mon"]["17:00"]
 
@@ -139,7 +136,7 @@ def test_schedule_next_starts_lookahead_preheat_and_intermediate_slot_keeps_it(m
     assert climate_targets(hass) == [20.0]
     assert timer.preheating is True
     assert timer.active_slot == sixteen
-    assert timer._preheat_target_slot_dt == at(17)
+    assert timer.cycle.slot_dt == at(17)
     assert timer.next_transition_dt == at(17)
     # No incomplete learning sample was cut at the intermediate slot.
     assert store.async_get_zone("bedroom").thermal.history == []
@@ -164,7 +161,7 @@ def test_temperature_change_rearms_timer_when_none_was_set(modules):
     set_now(modules, at(12, 30))
     hass, store, timer = build(modules, EVENING, room=21.0)
     asyncio.run(timer._async_schedule_next())
-    assert timer.preheat_dt is None
+    assert timer.plan is None
 
     hass.states.values["climate.bedroom"].attributes["current_temperature"] = 18.0
     armed = []
@@ -180,8 +177,31 @@ def test_temperature_change_rearms_timer_when_none_was_set(modules):
 
     # 18 → 20 °C at 1 °C/h × 1.10 safety = 132 min before 17:00.
     assert armed == [at(14, 48)]
-    assert timer.preheat_dt == at(14, 48)
-    assert timer.preheat_slot.time == "17:00"
+    assert timer.plan.start == at(14, 48)
+    assert timer.plan.slot.time == "17:00"
+
+
+def test_small_plan_moves_add_up_and_rearm_the_timer(modules, monkeypatch):
+    set_now(modules, at(12, 30))
+    hass, _store, timer = build(modules, EVENING, room=18.0)
+    armed = []
+    monkeypatch.setattr(
+        modules["scheduler_engine"], "async_track_point_in_time",
+        lambda _hass, _cb, when: armed.append(when) or (lambda: None),
+    )
+    asyncio.run(timer._async_schedule_next())
+    assert at(14, 48) in armed
+    armed.clear()
+
+    # Cooling by 0.015 °C moves the start one minute earlier each time.
+    for room in (17.985, 17.97, 17.955, 17.94):
+        hass.states.values["climate.bedroom"].attributes["current_temperature"] = room
+        timer._on_temp_state_change(None)
+
+    # 17.94 → 20 °C needs 136 min, i.e. 14:44.  The timer may lag the estimate
+    # by at most the one-minute tolerance.
+    assert armed == [at(14, 46), at(14, 44)]
+    assert timer.plan.start == armed[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -250,9 +270,9 @@ def test_holiday_return_targets_home_at_return_time(modules):
     assert (slot.time, slot.preset, transition, is_return) == ("16:00", "home", at(16), True)
     # 12 → 20 °C at 1 °C/h, uncapped, with the shared 10 % safety margin: 528 min.
     plan = timer._plan_preheat(zone, at(6), slot, transition, True)
-    assert plan[0].preset == "home"
-    assert plan[1] == at(16)
-    assert plan[3] == 528
+    assert plan.slot.preset == "home"
+    assert plan.slot_dt == at(16)
+    assert plan.lead_minutes == 528
 
 
 def test_return_target_is_held_until_next_slot_across_a_reload(modules):

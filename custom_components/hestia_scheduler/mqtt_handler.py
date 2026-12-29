@@ -28,7 +28,7 @@ from .const import (
 )
 
 if TYPE_CHECKING:
-    from .store import ScheduleStorage, ZoneConfig
+    from .store import ScheduleStorage
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -39,11 +39,9 @@ class MqttHandler:
     def __init__(self, hass: HomeAssistant, store: "ScheduleStorage") -> None:
         self.hass = hass
         self.store = store
-        self._subscriptions: list[Callable] = []
-        # Zones already subscribed.  async_setup() and SchedulerEngine both
-        # subscribe every zone, which registered each handler twice (every
-        # rollback ran once and then logged "no context available").
-        self._subscribed_zones: set[str] = set()
+        self._holiday_unsub: Callable | None = None
+        # zone_id -> unsubscribe callbacks, for every loaded zone
+        self._zone_unsubs: dict[str, list[Callable]] = {}
         # zone_id -> asyncio.Future resolved when preempt response arrives
         self._preempt_futures: dict[str, asyncio.Future] = {}
         # zone_id -> rollback context (expires, previous state)
@@ -86,7 +84,7 @@ class MqttHandler:
         return zone.name if zone and zone.name else zone_id
 
     async def async_setup(self) -> None:
-        """Subscribe to all relevant MQTT topics."""
+        """Subscribe to the whole-house topics."""
         @callback
         def _on_holiday_set(msg) -> None:
             try:
@@ -97,13 +95,9 @@ class MqttHandler:
                 payload = {}
             self.hass.async_create_task(self._async_process_holiday_request(payload))
 
-        self._subscriptions.append(
-            await async_subscribe(self.hass, MQTT_TOPIC_HOLIDAY_MODE, _on_holiday_set)
+        self._holiday_unsub = await async_subscribe(
+            self.hass, MQTT_TOPIC_HOLIDAY_MODE, _on_holiday_set
         )
-        zones = self.store.async_get_all_zones()
-        for zone in zones:
-            await self._async_subscribe_zone(zone.zone_id)
-        _LOGGER.debug("MQTT handler subscribed for %d zones", len(zones))
 
     async def _async_process_holiday_request(self, payload: dict) -> None:
         """Apply a request and expose its result on the retained state topic."""
@@ -129,13 +123,10 @@ class MqttHandler:
         await self.async_publish_state()
 
     async def async_subscribe_zone(self, zone_id: str) -> None:
-        """Subscribe to MQTT topics for a newly added zone."""
-        await self._async_subscribe_zone(zone_id)
-
-    async def _async_subscribe_zone(self, zone_id: str) -> None:
-        if zone_id in self._subscribed_zones:
+        """Subscribe to one zone's topics."""
+        if zone_id in self._zone_unsubs:
             return
-        self._subscribed_zones.add(zone_id)
+        unsubs = self._zone_unsubs[zone_id] = []
         response_topic = MQTT_TOPIC_PREEMPT_RESPONSE.format(zone_id=zone_id)
         rollback_topic = MQTT_TOPIC_ROLLBACK.format(zone_id=zone_id)
 
@@ -183,16 +174,24 @@ class MqttHandler:
             # Clear rollback context after use
             self._rollback_contexts.pop(zone_id, None)
 
-        unsub_response = await async_subscribe(self.hass, response_topic, _on_preempt_response)
-        unsub_rollback = await async_subscribe(self.hass, rollback_topic, _on_rollback)
-        self._subscriptions.extend([unsub_response, unsub_rollback])
+        unsubs.append(
+            await async_subscribe(self.hass, response_topic, _on_preempt_response)
+        )
+        unsubs.append(await async_subscribe(self.hass, rollback_topic, _on_rollback))
 
-    async def async_unload(self) -> None:
-        """Unsubscribe all MQTT topics."""
-        for unsub in self._subscriptions:
+    @callback
+    def async_unsubscribe_zone(self, zone_id: str) -> None:
+        """Unsubscribe one zone's topics and forget its pending rollback."""
+        for unsub in self._zone_unsubs.pop(zone_id, []):
             unsub()
-        self._subscriptions.clear()
-        self._subscribed_zones.clear()
+        self._rollback_contexts.pop(zone_id, None)
+
+    @callback
+    def async_unload(self) -> None:
+        """Unsubscribe the whole-house topics."""
+        if self._holiday_unsub:
+            self._holiday_unsub()
+            self._holiday_unsub = None
 
     # ------------------------------------------------------------------
     # Preemption flow
@@ -319,7 +318,10 @@ class MqttHandler:
 
     async def async_publish_state(self) -> None:
         """Publish full schedule state as a retained message."""
-        zones = self.store.async_get_all_zones()
+        zones = [
+            zone for zone in self.store.async_get_all_zones()
+            if zone.zone_id in self._zone_unsubs
+        ]
         payload: dict[str, Any] = {
             "zones": [],
             "published_at": dt_util.utcnow().isoformat(),
