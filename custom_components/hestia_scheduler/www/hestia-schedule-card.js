@@ -808,7 +808,7 @@ class HestiaScheduleCard extends HTMLElement {
           ${holidayBanner}
           <div style="display:flex;gap:4px;padding:8px 16px 6px;overflow-x:auto;scrollbar-width:none;">${tabsHtml}</div>
           <div style="padding:2px 16px 0;">${axisRow}</div>
-          <div id="week-grid" style="display:flex;flex-direction:column;gap:1px;padding:2px 16px 10px;position:relative;">
+          <div id="week-grid" style="display:flex;flex-direction:column;gap:1px;padding:2px 16px 10px;position:relative;isolation:isolate;">
             ${rowsHtml}
             <div id="hover-cursor" style="position:absolute;top:2px;bottom:10px;width:1px;background:rgba(255,255,255,0.4);pointer-events:none;z-index:20;display:none;">
               <div id="hover-label" style="position:absolute;top:2px;left:50%;transform:translateX(-50%);font-size:.6em;color:rgba(255,255,255,0.9);background:rgba(0,0,0,0.7);padding:1px 5px;border-radius:3px;white-space:nowrap;"></div>
