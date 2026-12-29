@@ -10,6 +10,7 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import enum
 import importlib.util
 from pathlib import Path
 import sys
@@ -59,8 +60,18 @@ def _install_ha_stubs() -> types.ModuleType:
     climate.SERVICE_SET_PRESET_MODE = "set_preset_mode"
     climate.SERVICE_SET_TEMPERATURE = "set_temperature"
     climate.ATTR_PRESET_MODE = "preset_mode"
+    climate.ClimateEntityFeature = enum.IntFlag(
+        "ClimateEntityFeature", {"TARGET_TEMPERATURE": 1, "TARGET_TEMPERATURE_RANGE": 2}
+    )
     ha_const = types.ModuleType("homeassistant.const")
     ha_const.ATTR_TEMPERATURE = "temperature"
+    ha_const.STATE_UNAVAILABLE = "unavailable"
+    ha_const.STATE_UNKNOWN = "unknown"
+    exceptions = types.ModuleType("homeassistant.exceptions")
+    exceptions.ServiceValidationError = type("ServiceValidationError", (Exception,), {})
+    exceptions.ServiceNotFound = type(
+        "ServiceNotFound", (exceptions.ServiceValidationError,), {}
+    )
 
     modules = {
         "homeassistant": homeassistant,
@@ -73,6 +84,7 @@ def _install_ha_stubs() -> types.ModuleType:
         "homeassistant.components": components,
         "homeassistant.components.climate": climate,
         "homeassistant.const": ha_const,
+        "homeassistant.exceptions": exceptions,
     }
     sys.modules.update(modules)
     return dt
@@ -95,7 +107,9 @@ def modules():
     package.__path__ = [str(COMPONENT)]
     sys.modules[package_name] = package
     loaded = {"dt": dt}
-    for leaf in ("const", "holiday", "store", "thermal_model", "scheduler_engine"):
+    for leaf in (
+        "const", "holiday", "thermostat", "store", "thermal_model", "scheduler_engine"
+    ):
         loaded[leaf] = _load(
             f"{package_name}.{leaf}", COMPONENT / f"{leaf}.py"
         )
@@ -127,7 +141,10 @@ class FakeHass:
         self.services = FakeServices()
 
     def async_create_task(self, coroutine):
-        return asyncio.create_task(coroutine)
+        # Like Home Assistant: the task runs at once, up to its first wait.
+        return asyncio.Task(
+            coroutine, loop=asyncio.get_running_loop(), eager_start=True
+        )
 
 
 def make_store(store_module, *, base_rate=1.0):
@@ -327,6 +344,7 @@ def test_preheat_markers_round_trip_in_zone_storage(modules):
             "reached_temp": 19.8,
             "completed": True,
             "tracking_ended_at": None,
+            "cooling": False,
         },
     }
 
@@ -541,6 +559,7 @@ def test_async_load_persists_legacy_marker_migration(modules):
             "reached_temp": 19.8,
             "completed": True,
             "tracking_ended_at": None,
+            "cooling": False,
         }
     }
 

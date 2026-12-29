@@ -131,6 +131,7 @@ def holiday_return_slot(
     resolve_temp: Callable[[Any], float | None],
     *,
     min_preset: str = HOLIDAY_RETURN_MIN_PRESET,
+    cooling: bool = False,
 ) -> Any | None:
     """Return the slot to reach (and hold) at the Holiday mode return time.
 
@@ -140,18 +141,21 @@ def holiday_return_slot(
     slot and ``min_preset``.  The copy fires at ``return_time`` (local HH:MM)
     so pre-heat markers and the card band end at the actual return.  It is
     never preemptable.  If the ``min_preset`` temperature is unknown the
-    scheduled slot is used unchanged.
+    scheduled slot is used unchanged.  While ``cooling``, the cooler one is
+    used instead.
     """
     if scheduled is None:
         return None
     floor = replace(
-        scheduled, preset=min_preset, temperature=None, preemptable=False
+        scheduled, preset=min_preset, temperature=None, temperature_high=None,
+        preemptable=False,
     )
     floor_temp = resolve_temp(floor)
     scheduled_temp = resolve_temp(scheduled)
     chosen = scheduled
     if floor_temp is not None and (
-        scheduled_temp is None or scheduled_temp < floor_temp
+        scheduled_temp is None
+        or (scheduled_temp > floor_temp if cooling else scheduled_temp < floor_temp)
     ):
         chosen = floor
     return replace(chosen, time=return_time, preemptable=False)

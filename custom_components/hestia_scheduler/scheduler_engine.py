@@ -2,10 +2,10 @@
 
 For each zone, a ZoneTimer:
 1. Determines the current active slot and the next transition
-2. Calculates a pre-heat start time via the thermal model for warming slots
+2. Calculates a pre-heat (or pre-cool) start time via the thermal model
 3. Sets async_track_point_in_time timers
 4. Handles preemptable slots (notify, wait for response)
-5. Executes climate service calls
+5. Sets the thermostat, and tries again while that fails
 6. Records heat-up events for learning
 7. Re-evaluates pre-heat lead time when room or outside temperatures change
 
@@ -24,13 +24,8 @@ from datetime import datetime, timedelta, time as dtime
 from typing import TYPE_CHECKING
 
 import homeassistant.util.dt as dt_util
-from homeassistant.components.climate import (
-    SERVICE_SET_PRESET_MODE,
-    SERVICE_SET_TEMPERATURE,
-    ATTR_PRESET_MODE,
-)
-from homeassistant.const import ATTR_TEMPERATURE
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ServiceNotFound, ServiceValidationError
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_point_in_time,
@@ -39,8 +34,10 @@ from homeassistant.helpers.event import (
 )
 
 from .const import (
+    COMMAND_RETRY_SECONDS,
+    COOL,
+    HEAT,
     PYTHON_WEEKDAY_MAP,
-    DEFAULT_MIN_LEAD_MINUTES,
     DEFAULT_MAX_LEAD_MINUTES,
     PREHEAT_TARGET_TOLERANCE,
 )
@@ -52,10 +49,12 @@ from .holiday import (
     parse_holiday_reply,
     validate_until,
 )
-from .thermal_model import adjusted_heat_rate
+from .store import PreHeatMarker, ScheduleSlot
+from .thermal_model import adjusted_heat_rate, shortfall
+from .thermostat import current_setting, is_available, slot_command
 
 if TYPE_CHECKING:
-    from .store import ScheduleStorage, ZoneConfig, ScheduleSlot
+    from .store import ScheduleStorage, ZoneConfig
     from .thermal_model import ThermalModel
     from .mqtt_handler import MqttHandler
 
@@ -173,13 +172,17 @@ def find_next_slot(
 
 @dataclass(frozen=True)
 class PreheatPlan:
-    """The pre-heat to arm next: reach ``slot`` at ``slot_dt`` by starting at ``start``."""
+    """The pre-heat to arm next: reach ``slot`` at ``slot_dt`` by starting at ``start``.
+
+    A pre-heat whose ``mode`` is COOL is a pre-cool; the rest is the same.
+    """
 
     slot: "ScheduleSlot"
     slot_dt: datetime
     start: datetime
     lead_minutes: int
     holiday_return: bool = False
+    mode: str = HEAT
 
 
 @dataclass
@@ -202,6 +205,18 @@ class PreheatCycle:
     target_temp: float
     holiday_return: bool = False
     sample_open: bool = True
+    mode: str = HEAT
+
+
+@dataclass
+class ClimateCommand:
+    """A target on its way to the thermostat."""
+
+    slot: ScheduleSlot
+    running: bool = False
+    failed: bool = False
+    # Failed because the thermostat was unavailable: try once it is back.
+    offline: bool = False
 
 
 @dataclass(frozen=True)
@@ -213,6 +228,7 @@ class NextPreheat:
     target_dt: datetime
     active: bool
     holiday_return: bool
+    mode: str
 
     @property
     def lead_minutes(self) -> int:
@@ -231,6 +247,7 @@ class ZoneSnapshot:
     preheating: bool
     preheat_started_at: datetime | None
     preheat_start_temp: float | None
+    preheat_mode: str | None
     next_preheat: NextPreheat | None
     # Slot the planned pre-heat aims for, else the next slot.
     target_slot: "ScheduleSlot | None"
@@ -240,6 +257,10 @@ class ZoneSnapshot:
     current_temp: float | None
     outside_temp: float | None
     adjusted_heat_rate: float
+    # HEAT or COOL: what the target, lead time and rate above are for.
+    mode: str
+    # False while the thermostat has not taken the last target.
+    applied: bool
 
 
 # ---------------------------------------------------------------------------
@@ -279,6 +300,11 @@ class ZoneTimer:
         # NOT cleared by _async_schedule_next, and applies to any slot.
         self._manual_skip: bool = False
         self._user_responded: bool = False
+
+        # The command that the thermostat has not taken yet, if any.
+        self._command: ClimateCommand | None = None
+        self._command_retry_cancel = None
+        self.applied: bool = True
 
         # Holiday return target held after the return time when it is warmer
         # than the scheduled slot: (slot, hold_until_utc).  In memory only.
@@ -324,7 +350,7 @@ class ZoneTimer:
     ) -> tuple["ScheduleSlot | None", int, datetime | None]:
         if self._holiday_active(now):
             window = self._holiday_window()
-            return zone.holiday_target, -1, window[0] if window else now
+            return self.thermal.holiday_target(zone), -1, window[0] if window else now
         hold = self._active_return_hold(now)
         if hold is not None:
             return hold, -1, None
@@ -343,7 +369,8 @@ class ZoneTimer:
     def _holiday_return_target(
         self, zone: "ZoneConfig", until: datetime
     ) -> tuple["ScheduleSlot | None", datetime | None]:
-        """Slot to reach by the return time: warmer of scheduled and Home."""
+        """Slot to reach by the return time: warmer of scheduled and Home
+        (the cooler one while the thermostat cools)."""
         scheduled, transition = holiday_next_transition(
             zone, until, find_active_slot
         )
@@ -351,7 +378,10 @@ class ZoneTimer:
             return None, None
         return_time = dt_util.as_local(until).strftime("%H:%M")
         return (
-            holiday_return_slot(scheduled, return_time, self.resolve_target_temp),
+            holiday_return_slot(
+                scheduled, return_time, self.resolve_target_temp,
+                cooling=self.thermal.primary_mode(self.zone_id) == COOL,
+            ),
             transition,
         )
 
@@ -373,6 +403,8 @@ class ZoneTimer:
         self,
         shutdown_time: datetime | None = None,
         previous_active: "ScheduleSlot | None" = None,
+        unfinished: "ScheduleSlot | None" = None,
+        unapplied: bool = False,
     ) -> None:
         """Start the zone timer, handling restart recovery if needed.
 
@@ -380,6 +412,8 @@ class ZoneTimer:
         before.  If it is unchanged the slot is NOT re-applied, so editing an
         unrelated day no longer wipes a manual wall-thermostat override, a
         rollback, or an in-progress pre-heat.
+        unfinished: a target the thermostat had not taken before the reload.
+        unapplied: the same, before Home Assistant was shut down.
         """
         if self._running:
             return
@@ -396,7 +430,7 @@ class ZoneTimer:
 
         if shutdown_time is not None:
             await self._async_recover_from_shutdown(
-                zone, shutdown_time, now, active_slot, active_start
+                zone, shutdown_time, now, active_slot, active_start, unapplied
             )
         elif active_slot is not None:
             if previous_active is not None and previous_active == active_slot:
@@ -405,6 +439,8 @@ class ZoneTimer:
                     "Zone %s: reload with unchanged active slot %s, not re-applying",
                     self.zone_id, active_slot.time,
                 )
+                if unfinished is not None:
+                    self._send(unfinished)
             else:
                 # Fresh start / active slot changed: apply current slot
                 await self._async_apply_slot(active_slot, is_recovery=False)
@@ -420,6 +456,8 @@ class ZoneTimer:
     async def async_disable(self) -> None:
         """Stop scheduling and forget the plan; the climate entity is untouched."""
         await self.async_stop()
+        self._command = None
+        self.applied = True
         self.cycle = None
         self.plan = None
         self._manual_skip = False
@@ -429,11 +467,18 @@ class ZoneTimer:
     async def async_reload(self, force_apply: bool = False) -> None:
         """Reload when schedule config changes."""
         previous_active = self.active_slot
+        unfinished = self._command.slot if self._command else None
+        if self.cycle is not None and unfinished is self.cycle.slot:
+            unfinished = None
         await self.async_stop()
+        self._command = None
         # The pre-heat will be re-evaluated (and restarted if still due) by
         # _async_schedule_next; discard the partial learning sample.
         self.cycle = None
-        await self.async_start(previous_active=None if force_apply else previous_active)
+        await self.async_start(
+            previous_active=None if force_apply else previous_active,
+            unfinished=unfinished,
+        )
 
     # ------------------------------------------------------------------
     # Restart recovery
@@ -446,6 +491,7 @@ class ZoneTimer:
         now: datetime,
         current_active_slot: "ScheduleSlot | None",
         current_active_start: datetime | None = None,
+        unapplied: bool = False,
     ) -> None:
         slot_at_shutdown, _, _ = self._effective_active(zone, shutdown_time)
         if current_active_slot is None:
@@ -456,6 +502,13 @@ class ZoneTimer:
         # whenever the downtime spanned a slot with the same time on another
         # day (e.g. a 24 h outage, or Mon 22:00 eco -> Tue 22:00 sleep).
         if current_active_start is not None and current_active_start <= shutdown_time:
+            if unapplied:
+                _LOGGER.info(
+                    "Zone %s: the thermostat had not taken %s before shutdown, applying",
+                    self.zone_id, current_active_slot.label,
+                )
+                await self._async_apply_slot(current_active_slot, is_recovery=True)
+                return
             self.active_slot = current_active_slot
             _LOGGER.debug(
                 "Zone %s: same slot at shutdown (%s), no action needed",
@@ -473,16 +526,12 @@ class ZoneTimer:
         if current_active_slot.preemptable:
             # Apply the slot but also publish rollback notification
             next_slot, next_dt = find_next_slot(zone, now)
-            prev_temp = slot_at_shutdown.temperature if slot_at_shutdown else None
-            prev_preset = slot_at_shutdown.preset if slot_at_shutdown else None
             await self._async_apply_slot(current_active_slot, is_recovery=True)
             await self.mqtt.async_publish_transition(
                 zone_id=self.zone_id,
                 user_responded=False,
-                new_temp=current_active_slot.temperature,
-                new_preset=current_active_slot.preset,
-                previous_temp=prev_temp,
-                previous_preset=prev_preset,
+                slot=current_active_slot,
+                previous=_slot_setting(slot_at_shutdown),
                 next_slot_time=next_dt,
             )
         else:
@@ -614,17 +663,13 @@ class ZoneTimer:
         """
         scheduled, _ = find_active_slot(zone, until)
         hold_until = find_next_slot(zone, until)[1]
-        if scheduled is None or hold_until is None or (
-            slot.preset == scheduled.preset
-            and slot.temperature == scheduled.temperature
-        ):
+        if scheduled is None or hold_until is None or slot.same_target(scheduled):
             self._return_hold = None
             return
         self._return_hold = (slot, hold_until)
         _LOGGER.info(
             "Zone %s: holding holiday return target %s until %s",
-            self.zone_id, slot.preset or f"{slot.temperature}°C",
-            hold_until.isoformat(),
+            self.zone_id, slot.label, hold_until.isoformat(),
         )
 
     # ------------------------------------------------------------------
@@ -649,7 +694,9 @@ class ZoneTimer:
         Because every candidate is estimated from the same room temperature,
         an earlier start for a later slot implies it is the warmest target in
         the window, so heating towards it never undershoots an intermediate
-        slot.
+        slot.  (For cooling: the coolest target, never overshoots.)  That does
+        not hold between heating and cooling, so the first of the two that is
+        needed decides, and the look-ahead ends where the other one begins.
         """
         best: PreheatPlan | None = None
         horizon = first_dt + timedelta(minutes=DEFAULT_MAX_LEAD_MINUTES)
@@ -669,12 +716,16 @@ class ZoneTimer:
         for slot, slot_dt, is_return in self._iter_transitions(
             zone, first_slot, first_dt, first_is_holiday_return, horizon
         ):
-            lead = self._calc_lead_minutes(slot, holiday_return=is_return)
-            if lead <= 0:
+            demand = self._demand(slot)
+            if demand is None:
                 continue
+            mode, target = demand
+            if best is not None and mode != best.mode:
+                break
+            lead = self._calc_lead_minutes(mode, target, holiday_return=is_return)
             start = slot_dt - timedelta(minutes=lead)
             if best is None or start < best.start:
-                best = PreheatPlan(slot, slot_dt, start, lead, is_return)
+                best = PreheatPlan(slot, slot_dt, start, lead, is_return, mode)
         if best is not None and best.slot_dt != first_dt:
             _LOGGER.info(
                 "Zone %s: look-ahead pre-heat targets %s slot at %s "
@@ -726,12 +777,15 @@ class ZoneTimer:
 
         current_temp = self.thermal.get_current_temp(self.zone_id)
         outside_temp = self.thermal.get_outside_temp(self.zone_id)
-        target_temp = self.resolve_target_temp(plan.slot)
+        target_temp = self.resolve_target_temp(plan.slot, plan.mode)
 
         # Conditions may have changed since the timer was armed (sun, cooking,
         # another zone).  Applying a non-warming slot early would also pre-empt
         # a setback before the user had a chance to cancel it.
-        if target_temp is None or (current_temp is not None and current_temp >= target_temp):
+        if target_temp is None or (
+            current_temp is not None
+            and shortfall(plan.mode, target_temp, current_temp) <= 0
+        ):
             _LOGGER.info(
                 "Zone %s: pre-heat for %s no longer needed (current=%s, target=%s)",
                 self.zone_id, plan.slot.time, current_temp, target_temp,
@@ -759,6 +813,7 @@ class ZoneTimer:
             outside_temp=outside_temp,
             target_temp=target_temp,
             holiday_return=plan.holiday_return,
+            mode=plan.mode,
         )
         self._write_preheat_marker(reached_temp=current_temp, completed=False)
 
@@ -767,8 +822,9 @@ class ZoneTimer:
             return
 
         _LOGGER.info(
-            "Zone %s: starting pre-heat for %s slot at %s (current=%s, target=%.1f, preset=%s)",
+            "Zone %s: starting pre-%s for %s slot at %s (current=%s, target=%.1f, preset=%s)",
             self.zone_id,
+            plan.mode,
             plan.slot.time,
             plan.slot_dt.isoformat(),
             f"{current_temp:.1f}" if current_temp is not None else "unknown",
@@ -776,7 +832,7 @@ class ZoneTimer:
             plan.slot.preset,
         )
 
-        await self._async_call_climate(zone.climate_entity, plan.slot)
+        self._send(plan.slot)
         self.publish()
 
     # ------------------------------------------------------------------
@@ -797,25 +853,18 @@ class ZoneTimer:
         if zone is None or not zone.enabled:
             return
 
-        climate_state = self.hass.states.get(zone.climate_entity)
-        current_temp = climate_state.attributes.get("temperature") if climate_state else None
-        current_preset = climate_state.attributes.get("preset_mode") if climate_state else None
-
+        current = current_setting(self.hass.states.get(zone.climate_entity))
         remaining_secs = max(1, int((slot_dt - now).total_seconds()))
 
         _LOGGER.info(
             "Zone %s: publishing preempt MQTT now (%d sec before transition to %s)",
-            self.zone_id, remaining_secs,
-            slot.preset or f"{slot.temperature}°C",
+            self.zone_id, remaining_secs, slot.label,
         )
 
         should_proceed, user_responded = await self.mqtt.async_request_preemption(
             zone_id=self.zone_id,
-            current_temp=current_temp,
-            current_preset=current_preset,
-            next_temp=slot.temperature,
-            next_preset=slot.preset,
-            scheduled_time=slot.time,
+            current=current,
+            slot=slot,
             lead_seconds=remaining_secs,
         )
 
@@ -824,7 +873,7 @@ class ZoneTimer:
             self._skip_next = True
             _LOGGER.info(
                 "Zone %s: user chose to skip transition to %s",
-                self.zone_id, slot.preset or f"{slot.temperature}°C",
+                self.zone_id, slot.label,
             )
         elif user_responded:
             _LOGGER.info(
@@ -858,17 +907,10 @@ class ZoneTimer:
         # Record current state for rollback context.  While pre-heating the
         # climate entity already holds the NEW slot, so the "previous" state
         # must come from the slot that was active before the pre-heat.
-        climate_state = self.hass.states.get(zone.climate_entity)
-        prev_temp = None
-        prev_preset = None
         if self.preheating and self.active_slot is not None:
-            prev_temp = self.active_slot.temperature
-            prev_preset = self.active_slot.preset
-        elif climate_state:
-            prev_temp = climate_state.attributes.get("temperature")
-            prev_preset = climate_state.attributes.get("preset_mode")
-            if prev_preset == "none":
-                prev_preset = None
+            previous = _slot_setting(self.active_slot)
+        else:
+            previous = current_setting(self.hass.states.get(zone.climate_entity))
 
         # Check if preemption response (or the skip service) said to skip
         if (slot.preemptable and self._skip_next) or self._manual_skip:
@@ -885,10 +927,9 @@ class ZoneTimer:
                 # A look-ahead pre-heat for a LATER slot keeps running.
                 await self._async_revert_preheat()
             key = self._override_key(slot_dt, slot.time)
+            kept = _slot_setting(self.active_slot) if self.active_slot else previous
             self._record_slot_override(
-                key,
-                restored_preset=self.active_slot.preset if self.active_slot else prev_preset,
-                restored_temp=self.active_slot.temperature if self.active_slot else prev_temp,
+                key, restored_preset=kept[2], restored_temp=kept[0]
             )
             await self._async_schedule_next()
             return
@@ -899,21 +940,21 @@ class ZoneTimer:
             self._preempt_task = None
 
         # A look-ahead pre-heat aims at a LATER slot.  An intermediate slot
-        # that is not warmer than that target must not interrupt it: the
+        # that does not ask for more than that target must not interrupt it: the
         # climate entity keeps the pre-heat target and the slot only becomes
         # the schedule's nominal active slot (restored if the pre-heat is
         # reverted).
         cycle = self.cycle
         if cycle is not None and slot_dt < cycle.slot_dt:
-            slot_temp = self.resolve_target_temp(slot)
-            target_temp = self.resolve_target_temp(cycle.slot)
+            slot_temp = self.resolve_target_temp(slot, cycle.mode)
+            target_temp = self.resolve_target_temp(cycle.slot, cycle.mode)
             if target_temp is None:
                 target_temp = cycle.target_temp
-            if slot_temp is None or slot_temp <= target_temp:
+            if slot_temp is None or shortfall(cycle.mode, slot_temp, target_temp) <= 0:
                 _LOGGER.info(
-                    "Zone %s: %s slot reached while pre-heating for the %s slot "
-                    "(%s°C ≤ %s°C); keeping the pre-heat target",
-                    self.zone_id, slot.time, cycle.slot.time, slot_temp, target_temp,
+                    "Zone %s: %s slot (%s°C) reached while pre-heating for the %s "
+                    "slot (%s°C); keeping the pre-heat target",
+                    self.zone_id, slot.time, slot_temp, cycle.slot.time, target_temp,
                 )
                 self.active_slot = slot
                 if not holiday_return:
@@ -937,13 +978,13 @@ class ZoneTimer:
                 # A missing temperature cannot produce a useful sample, but the
                 # cycle stays tracked so a later climate update can complete it.
                 if current is not None:
-                    shortfall = cycle.target_temp - current
-                    if shortfall > PREHEAT_TARGET_TOLERANCE:
+                    missing = shortfall(cycle.mode, cycle.target_temp, current)
+                    if missing > PREHEAT_TARGET_TOLERANCE:
                         self._write_preheat_marker(current, completed=False)
                         _LOGGER.info(
                             "Zone %s: target slot started %.2f°C short; "
                             "continuing learning until target or next slot",
-                            self.zone_id, shortfall,
+                            self.zone_id, missing,
                         )
                     else:
                         self._record_preheat_sample(
@@ -976,10 +1017,8 @@ class ZoneTimer:
             await self.mqtt.async_publish_transition(
                 zone_id=self.zone_id,
                 user_responded=self._user_responded,
-                new_temp=slot.temperature,
-                new_preset=slot.preset,
-                previous_temp=prev_temp,
-                previous_preset=prev_preset,
+                slot=slot,
+                previous=previous,
                 next_slot_time=next_dt,
             )
 
@@ -999,14 +1038,68 @@ class ZoneTimer:
         self.active_slot = slot
         prefix = "RECOVERY: " if is_recovery else ""
         _LOGGER.info(
-            "%sZone %s: applying slot %s (temp=%s, preset=%s)",
-            prefix, self.zone_id, slot.time, slot.temperature, slot.preset,
+            "%sZone %s: applying slot %s (%s)",
+            prefix, self.zone_id, slot.time, slot.label,
         )
-        await self._async_call_climate(zone.climate_entity, slot)
+        self._send(slot)
 
-        # After applying a preset, give HA a moment to update the entity state,
-        # then learn and persist the preset→temperature mapping.
-        if slot.preset is not None:
+    @callback
+    def _send(self, slot: "ScheduleSlot") -> None:
+        """Set the thermostat to a slot's target, replacing any unfinished command.
+
+        The call runs in a task of its own, so that a slow or failing thermostat
+        never holds up the schedule.  If it fails, or the thermostat is offline,
+        it is repeated until it succeeds or another target replaces it.
+        """
+        self._cancel_command_retry()
+        self._command = command = ClimateCommand(slot)
+        self.hass.async_create_task(self._async_deliver(command))
+
+    async def _async_deliver(self, command: ClimateCommand) -> None:
+        zone = self.store.async_get_zone(self.zone_id)
+        if zone is None or command is not self._command or command.running:
+            return
+        self._cancel_command_retry()
+        state = self.hass.states.get(zone.climate_entity)
+        if not is_available(state):
+            self._command_failed(command, "it is unavailable", offline=True)
+            return
+        if command.slot is self.active_slot and self._holiday_active(dt_util.utcnow()):
+            # Chosen before the thermostat had reported which presets it has.
+            command.slot = self.active_slot = self.thermal.holiday_target(zone)
+
+        service, data = slot_command(state, command.slot)
+        command.running = True
+        try:
+            await self.hass.services.async_call(
+                CLIMATE_DOMAIN,
+                service,
+                {"entity_id": zone.climate_entity, **data},
+                blocking=True,
+            )
+        except ServiceNotFound as err:  # the climate integration is not set up yet
+            self._command_failed(command, err)
+        except ServiceValidationError as err:
+            self._command_refused(command, err)
+        except Exception as err:  # noqa: BLE001 - thermostat integrations raise anything
+            self._command_failed(command, err)
+        else:
+            self._command_done(command)
+        finally:
+            command.running = False
+
+    def _command_done(self, command: ClimateCommand) -> None:
+        if command is not self._command:
+            return
+        self._command = None
+        if command.failed:
+            _LOGGER.info(
+                "Zone %s: the thermostat now has %s", self.zone_id, command.slot.label
+            )
+        self._set_applied(True)
+        # Give the entity a moment to update its state, then learn and persist
+        # the preset→temperature mapping.
+        if command.slot.preset is not None and self._running:
             self._cancel_preset_learning()
 
             @callback
@@ -1018,28 +1111,50 @@ class ZoneTimer:
                 self.hass, PRESET_LEARN_DELAY, _learn_preset
             )
 
-    async def _async_call_climate(
-        self, entity_id: str, slot: "ScheduleSlot"
+    def _command_refused(self, command: ClimateCommand, reason: object) -> None:
+        """The thermostat will never accept this target, so do not repeat it."""
+        _LOGGER.error(
+            "Zone %s: the thermostat refused %s: %s",
+            self.zone_id, command.slot.label, reason,
+        )
+        if command is self._command:
+            self._command = None
+            self._set_applied(False)
+
+    def _command_failed(
+        self, command: ClimateCommand, reason: object, *, offline: bool = False
     ) -> None:
-        """Call the appropriate climate service for a slot."""
-        if slot.preset is not None:
-            await self.hass.services.async_call(
-                CLIMATE_DOMAIN,
-                SERVICE_SET_PRESET_MODE,
-                {
-                    "entity_id": entity_id,
-                    ATTR_PRESET_MODE: slot.preset,
-                },
-            )
-        elif slot.temperature is not None:
-            await self.hass.services.async_call(
-                CLIMATE_DOMAIN,
-                SERVICE_SET_TEMPERATURE,
-                {
-                    "entity_id": entity_id,
-                    ATTR_TEMPERATURE: slot.temperature,
-                },
-            )
+        if command is not self._command:
+            return
+        _LOGGER.log(
+            logging.DEBUG if command.failed else logging.WARNING,
+            "Zone %s: could not set the thermostat to %s, trying again: %s",
+            self.zone_id, command.slot.label, reason,
+        )
+        command.failed = True
+        command.offline = offline
+        self._set_applied(False)
+        if not self._running:
+            return
+
+        @callback
+        def _retry(_now):
+            self._command_retry_cancel = None
+            self.hass.async_create_task(self._async_deliver(command))
+
+        self._command_retry_cancel = async_call_later(
+            self.hass, COMMAND_RETRY_SECONDS, _retry
+        )
+
+    def _set_applied(self, applied: bool) -> None:
+        if applied != self.applied:
+            self.applied = applied
+            self.publish(card=False)
+
+    @property
+    def unfinished(self) -> bool:
+        """Whether the thermostat still has to take the last target."""
+        return self._command is not None
 
     # ------------------------------------------------------------------
     # Rollback (called by MqttHandler via callback)
@@ -1048,31 +1163,24 @@ class ZoneTimer:
     async def async_rollback(
         self,
         temperature: float | None,
+        temperature_high: float | None,
         preset: str | None,
     ) -> None:
         """Restore the previous state of this zone."""
         zone = self.store.async_get_zone(self.zone_id)
         if zone is None:
             return
-        _LOGGER.info(
-            "Zone %s: rolling back to temp=%s preset=%s",
-            self.zone_id, temperature, preset,
-        )
-        if preset is not None:
-            await self.hass.services.async_call(
-                CLIMATE_DOMAIN,
-                SERVICE_SET_PRESET_MODE,
-                {"entity_id": zone.climate_entity, ATTR_PRESET_MODE: preset},
-            )
-        elif temperature is not None:
-            await self.hass.services.async_call(
-                CLIMATE_DOMAIN,
-                SERVICE_SET_TEMPERATURE,
-                {"entity_id": zone.climate_entity, ATTR_TEMPERATURE: temperature},
-            )
-        else:
+        if preset is None and temperature is None:
             _LOGGER.warning("Zone %s: rollback has no target, skipping", self.zone_id)
             return
+        if preset is not None:
+            target = ScheduleSlot("00:00", preset=preset)
+        else:
+            target = ScheduleSlot(
+                "00:00", temperature=temperature, temperature_high=temperature_high
+            )
+        _LOGGER.info("Zone %s: rolling back to %s", self.zone_id, target.label)
+        self._send(target)
 
         # Record an override for the slot that was just undone (active_slot at rollback
         # time is the slot that fired and was rolled back from).
@@ -1119,21 +1227,34 @@ class ZoneTimer:
     # Lead time calculation
     # ------------------------------------------------------------------
 
-    def resolve_target_temp(self, slot: "ScheduleSlot") -> float | None:
-        """Return the target temperature for a slot, resolving presets via cache."""
-        if slot.temperature is not None:
-            return slot.temperature
-        if slot.preset is not None:
-            return self.thermal.resolve_preset_temp(self.zone_id, slot.preset)
-        return None
+    def resolve_target_temp(
+        self, slot: "ScheduleSlot", mode: str | None = None
+    ) -> float | None:
+        """Return a slot's room temperature when heating or cooling, if known.
 
-    def _climate_is_off(self) -> bool:
-        """True if the zone's climate entity has been switched off (HVAC mode)."""
-        zone = self.store.async_get_zone(self.zone_id)
-        if zone is None:
-            return False
-        state = self.hass.states.get(zone.climate_entity)
-        return state is not None and state.state == "off"
+        Without ``mode``: what the thermostat mainly does now.
+        """
+        if mode is None:
+            mode = self.thermal.primary_mode(self.zone_id)
+        return self.thermal.slot_target(self.zone_id, slot, mode)
+
+    def _demand(self, slot: "ScheduleSlot") -> tuple[str, float] | None:
+        """Return (mode, target) if the room must be heated or cooled for a slot.
+
+        An unknown preset temperature is no demand: applying a setback (e.g.
+        "away") early would bypass its pre-emption notification.
+        """
+        current = self.thermal.get_current_temp(self.zone_id)
+        if current is None:
+            return None
+        modes = self.thermal.active_modes(self.zone_id)
+        if modes is None:
+            modes = (self.thermal.primary_mode(self.zone_id),)
+        for mode in modes:
+            target = self.resolve_target_temp(slot, mode)
+            if target is not None and shortfall(mode, target, current) > 0:
+                return mode, target
+        return None
 
     def next_preheat(self, now: datetime) -> NextPreheat | None:
         """Return the pre-heat to show the user.
@@ -1144,12 +1265,12 @@ class ZoneTimer:
         if self.cycle is not None and now < self.cycle.slot_dt:
             return NextPreheat(
                 self.cycle.started_at, self.cycle.slot, self.cycle.slot_dt,
-                True, self.cycle.holiday_return,
+                True, self.cycle.holiday_return, self.cycle.mode,
             )
         if self.plan is not None and self.plan.slot_dt > now:
             return NextPreheat(
                 self.plan.start, self.plan.slot, self.plan.slot_dt,
-                False, self.plan.holiday_return,
+                False, self.plan.holiday_return, self.plan.mode,
             )
         return None
 
@@ -1160,6 +1281,12 @@ class ZoneTimer:
             return None
         outside_temp = self.thermal.get_outside_temp(self.zone_id)
         target_slot = self.plan.slot if self.plan else self.next_slot
+        if self.plan is not None:
+            mode = self.plan.mode
+        elif self.cycle is not None:
+            mode = self.cycle.mode
+        else:
+            mode = self.thermal.primary_mode(self.zone_id)
         if self.plan is not None:
             lead = max(0, round(
                 (self.plan.slot_dt - self.plan.start).total_seconds() / 60
@@ -1175,13 +1302,20 @@ class ZoneTimer:
             preheating=self.preheating,
             preheat_started_at=self.cycle.started_at if self.cycle else None,
             preheat_start_temp=self.cycle.start_temp if self.cycle else None,
+            preheat_mode=self.cycle.mode if self.cycle else None,
             next_preheat=self.next_preheat(dt_util.utcnow()),
             target_slot=target_slot,
-            target_temp=self.resolve_target_temp(target_slot) if target_slot else None,
+            target_temp=(
+                self.resolve_target_temp(target_slot, mode) if target_slot else None
+            ),
             lead_minutes=lead,
             current_temp=self.thermal.get_current_temp(self.zone_id),
             outside_temp=outside_temp,
-            adjusted_heat_rate=adjusted_heat_rate(zone.thermal, outside_temp),
+            adjusted_heat_rate=adjusted_heat_rate(
+                zone.thermal_for(mode), outside_temp, mode
+            ),
+            mode=mode,
+            applied=self.applied,
         )
 
     def holiday_state(self) -> dict:
@@ -1199,7 +1333,7 @@ class ZoneTimer:
             "until": dt_util.as_local(until_utc).isoformat(),
             "set_at": dt_util.as_local(holiday.set_at).isoformat(),
             "source": holiday.source,
-            "target": zone.holiday_target.to_dict(),
+            "target": self.thermal.holiday_target(zone).to_dict(),
         }
         if not active or not zone.enabled:
             return state
@@ -1231,8 +1365,6 @@ class ZoneTimer:
         cycle = self.cycle
         if cycle is None or not cycle.sample_open:
             return
-        from .store import PreHeatMarker
-
         self.store.async_set_preheat_marker(
             self.zone_id,
             cycle.slot_day,
@@ -1247,6 +1379,7 @@ class ZoneTimer:
                     if tracking_ended_at is not None
                     else None
                 ),
+                cooling=cycle.mode == COOL,
             ),
         )
         self.publish()
@@ -1290,6 +1423,7 @@ class ZoneTimer:
             outside_temp=cycle.outside_temp,
             minutes_to_reach=minutes,
             completed=completed,
+            mode=cycle.mode,
         )
         self._close_sample(current, completed=completed, ended_at=now)
         if result.accepted:
@@ -1321,7 +1455,7 @@ class ZoneTimer:
                 "Zone %s: reverting pre-heat, restoring active slot %s",
                 self.zone_id, self.active_slot.time,
             )
-            await self._async_call_climate(zone.climate_entity, self.active_slot)
+            self._send(self.active_slot)
         self.publish()
 
     async def async_request_skip_next(self) -> None:
@@ -1340,7 +1474,7 @@ class ZoneTimer:
     def _abort_preheat(self) -> None:
         """Cancel the running pre-heat cycle without recording a heat event."""
         _LOGGER.info(
-            "Zone %s: climate entity turned off during pre-heat, "
+            "Zone %s: thermostat turned off or to another mode during pre-heat, "
             "aborting pre-heat and discarding learning data",
             self.zone_id,
         )
@@ -1354,30 +1488,16 @@ class ZoneTimer:
         self.publish()
 
     def _calc_lead_minutes(
-        self, slot: "ScheduleSlot", holiday_return: bool = False
+        self, mode: str, target: float, holiday_return: bool = False
     ) -> int:
-        """Return pre-heat lead minutes for a slot (0 if no heating needed)."""
-        if self._climate_is_off():
-            return 0
-
-        target = self.resolve_target_temp(slot)
-        if target is None:
-            # Unknown preset temperature: we cannot tell whether this is a
-            # warming slot.  Pre-heating a setback (e.g. "away") would apply it
-            # early and bypass its pre-emption notification.
-            return 0
-
-        current = self.thermal.get_current_temp(self.zone_id)
-        if current is None:
-            return DEFAULT_MIN_LEAD_MINUTES
-
-        outside = self.thermal.get_outside_temp(self.zone_id)
+        """Return the minutes needed to heat or cool the room to ``target``."""
         lead = self.thermal.estimate_lead_minutes(
             self.zone_id,
-            current,
+            self.thermal.get_current_temp(self.zone_id),
             target,
-            outside,
+            self.thermal.get_outside_temp(self.zone_id),
             max_minutes=None if holiday_return else DEFAULT_MAX_LEAD_MINUTES,
+            mode=mode,
         )
         if holiday_return and lead > 48 * 60:
             _LOGGER.warning(
@@ -1415,11 +1535,19 @@ class ZoneTimer:
         # after startup, and they can be changed at any time.
         self.thermal.update_preset_cache(self.zone_id)
 
+        command = self._command
+        if command is not None and command.offline and is_available(
+            self.thermal.climate_state(self.zone_id)
+        ):
+            self.hass.async_create_task(self._async_deliver(command))
+
+        if self.cycle is not None:
+            modes = self.thermal.active_modes(self.zone_id)
+            if modes is not None and self.cycle.mode not in modes:
+                self._abort_preheat()
         plan_changed = False
-        if not self.preheating:
+        if self.cycle is None:
             plan_changed = self._replan_preheat()
-        elif self._climate_is_off():
-            self._abort_preheat()
         else:
             self._check_target_reached()
         # Every update refreshes the sensors, but the card reloads its zones
@@ -1455,7 +1583,7 @@ class ZoneTimer:
             self.hass.async_create_task(self._async_start_preheat(self.plan))
         elif (
             armed is None
-            or armed.slot_dt != plan.slot_dt
+            or (armed.slot_dt, armed.mode) != (plan.slot_dt, plan.mode)
             or abs(plan.start - armed.start) > PLAN_REARM_TOLERANCE
         ):
             self.plan = plan
@@ -1479,7 +1607,9 @@ class ZoneTimer:
         if cycle is None or not cycle.sample_open or cycle.start_temp is None:
             return
         current = self.thermal.get_current_temp(self.zone_id)
-        if current is None or current < cycle.target_temp - PREHEAT_TARGET_TOLERANCE:
+        if current is None or (
+            shortfall(cycle.mode, cycle.target_temp, current) > PREHEAT_TARGET_TOLERANCE
+        ):
             return
 
         now = dt_util.utcnow()
@@ -1513,6 +1643,11 @@ class ZoneTimer:
             self._learn_preset_cancel()
             self._learn_preset_cancel = None
 
+    def _cancel_command_retry(self) -> None:
+        if self._command_retry_cancel:
+            self._command_retry_cancel()
+            self._command_retry_cancel = None
+
     def _cancel_main_timer(self) -> None:
         if self._main_timer_cancel:
             self._main_timer_cancel()
@@ -1537,6 +1672,16 @@ class ZoneTimer:
         self._cancel_preempt_timer()
         self._cancel_temp_tracking()
         self._cancel_preset_learning()
+        self._cancel_command_retry()
+
+
+def _slot_setting(
+    slot: "ScheduleSlot | None",
+) -> tuple[float | None, float | None, str | None]:
+    """Return a slot's target in the form of thermostat.current_setting."""
+    if slot is None:
+        return None, None, None
+    return slot.temperature, slot.temperature_high, slot.preset
 
 
 # ---------------------------------------------------------------------------
@@ -1568,11 +1713,15 @@ class SchedulerEngine:
         mqtt.set_holiday_state_provider(self.get_holiday_state)
 
     async def _async_rollback(
-        self, zone_id: str, temperature: float | None, preset: str | None
+        self,
+        zone_id: str,
+        temperature: float | None,
+        temperature_high: float | None,
+        preset: str | None,
     ) -> None:
         timer = self._timers.get(zone_id)
         if timer:
-            await timer.async_rollback(temperature, preset)
+            await timer.async_rollback(temperature, temperature_high, preset)
 
     async def async_start(self) -> None:
         """Start every registered zone, with restart recovery.
@@ -1593,8 +1742,14 @@ class SchedulerEngine:
             self.store.async_clear_holiday()
             await self.store.async_save()
 
-        for timer in list(self._timers.values()):
-            await timer.async_start(shutdown_time)
+        unapplied = self.store.unapplied_zones
+        self.store.unapplied_zones = []
+        for zone_id, timer in list(self._timers.items()):
+            try:
+                await timer.async_start(shutdown_time, unapplied=zone_id in unapplied)
+            except Exception:
+                # One zone's problem must not leave the others without heating.
+                _LOGGER.exception("Zone %s could not be started", zone_id)
         self._arm_holiday_expiry_fallback()
         self._purge_expired()
         self._purge_cancel = async_track_time_interval(
@@ -1663,6 +1818,10 @@ class SchedulerEngine:
         timer = self._timers.get(zone_id)
         if timer:
             await timer.async_request_skip_next()
+
+    def unapplied_zones(self) -> list[str]:
+        """Return the zones whose thermostat still has to take its target."""
+        return [zone_id for zone_id, timer in self._timers.items() if timer.unfinished]
 
     def loaded_zones(self) -> list["ZoneConfig"]:
         """Return the zones with a loaded config entry, in stored order."""

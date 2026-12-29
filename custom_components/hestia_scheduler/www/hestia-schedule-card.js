@@ -204,12 +204,21 @@ function tempColor(temp) {
   const lig = Math.max(40, Math.min(58, lerp(c, 6, 25, 40, 58)));
   return `hsl(${hue.toFixed(0)},80%,${lig.toFixed(0)}%)`;
 }
-function resolveTemp(slot, presetTemperatures = {}) {
-  if (slot.temperature != null) return slot.temperature;
-  const value = presetTemperatures?.[slot.preset];
+// The room temperature a slot aims for: while the thermostat is cooling that is
+// the slot's upper temperature, if it has one.
+function resolveTemp(slot, zone) {
+  if (slot.temperature != null) return zone?.cooling ? slot.temperature_high ?? slot.temperature : slot.temperature;
+  const value = zone?.preset_temperatures?.[slot.preset];
   return Number.isFinite(Number(value)) ? Number(value) : 15;
 }
-function slotColor(slot, presetTemperatures = {}) { return tempColor(resolveTemp(slot, presetTemperatures)); }
+function slotColor(slot, zone) { return tempColor(resolveTemp(slot, zone)); }
+// "20.0°C", or "20.0–25.0°C" for a target with an upper temperature.
+function targetLabel(target) {
+  const high = target.temperature_high;
+  return `${Number(target.temperature).toFixed(1)}${high != null ? `–${Number(high).toFixed(1)}` : ""}°C`;
+}
+// A second, "cool above" temperature only makes sense if the thermostat does both.
+function hasTwoTargets(zone) { return !!(zone?.can_heat && zone?.can_cool); }
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -236,6 +245,10 @@ function presetIcon(preset, size, color) {
   if (!preset) return "";
   const icon = PRESET_MDI[preset] ?? "mdi:thermostat";
   return `<ha-icon icon="${icon}" style="--mdc-icon-size:${size}px;color:${color};vertical-align:middle;"></ha-icon>`;
+}
+
+function actionIcon(cooling, size) {
+  return `<ha-icon icon="${cooling ? "mdi:snowflake" : "mdi:fire"}" style="--mdc-icon-size:${size}px;color:${cooling ? "#4FC3F7" : "var(--error-color,#ef5350)"};"></ha-icon>`;
 }
 
 function buildSegments(slots) {
@@ -318,9 +331,10 @@ class HestiaScheduleDayRow extends HTMLElement {
     this._preheat = p ?? [];
     this._render();
   }
-  set heatingOn(v) {
-    if (v === this._heatingOn) return;
-    this._heatingOn = v;
+  // "heating", "cooling" or anything else the thermostat reports.
+  set action(v) {
+    if (v === this._action) return;
+    this._action = v;
     this._render();
   }
 
@@ -363,7 +377,7 @@ class HestiaScheduleDayRow extends HTMLElement {
     const overrides = this._zone?.slot_overrides ?? {};
     const segHtml = segs.length > 0
       ? segs.map((s, i) => {
-          const color = slotColor(s.slot, this._zone.preset_temperatures);
+          const color = slotColor(s.slot, this._zone);
           const overrideKey = `${this._day}:${s.slot.time}`;
           const override = overrides[overrideKey];
           const holidayAffected = holidayAffectsSegment(
@@ -375,7 +389,7 @@ class HestiaScheduleDayRow extends HTMLElement {
             const holidayColor = "#CE93D8";
             lbl = holidayTarget.preset
               ? presetIcon(holidayTarget.preset, 15, holidayColor)
-              : `<span style="font-size:.72em;font-weight:600;color:${holidayColor};">${Number(holidayTarget.temperature).toFixed(1)}°C</span>`;
+              : `<span style="font-size:.72em;font-weight:600;color:${holidayColor};">${targetLabel(holidayTarget)}</span>`;
             bell = "";
           } else if (override) {
             const restoredPreset = override.restored_preset;
@@ -393,7 +407,7 @@ class HestiaScheduleDayRow extends HTMLElement {
             const icon = s.slot.preset ? presetIcon(s.slot.preset, 15, "#fff") : "";
             lbl = s.slot.preset
               ? icon
-              : `<span style="font-size:.72em;font-weight:600;">${resolveTemp(s.slot, this._zone.preset_temperatures).toFixed(1)}°C</span>`;
+              : `<span style="font-size:.72em;font-weight:600;">${targetLabel(s.slot)}</span>`;
             bell = s.slot.preemptable
               ? `<ha-icon icon="mdi:bell-alert" style="--mdc-icon-size:12px;color:#FFD54F;vertical-align:middle;margin-left:2px;"></ha-icon>` : "";
           }
@@ -423,7 +437,7 @@ class HestiaScheduleDayRow extends HTMLElement {
       const gradWidth = ((ph.endMinutes - ph.startMinutes) / TOTAL_MINS * 100).toFixed(3);
       const fireLeft = (ph.startMinutes / TOTAL_MINS * 100).toFixed(3);
       const fire = ph.showFire
-        ? `<div style="position:absolute;bottom:0;left:${fireLeft}%;z-index:5;pointer-events:none;line-height:0;transform:translateX(-50%);filter:drop-shadow(0 0 1px rgba(0,0,0,.9));"><ha-icon icon="mdi:fire" style="--mdc-icon-size:10px;color:var(--error-color,#ef5350);"></ha-icon></div>`
+        ? `<div style="position:absolute;bottom:0;left:${fireLeft}%;z-index:5;pointer-events:none;line-height:0;transform:translateX(-50%);filter:drop-shadow(0 0 1px rgba(0,0,0,.9));">${actionIcon(ph.cooling, 10)}</div>`
         : "";
       return `<div style="position:absolute;top:0;height:100%;left:${gradLeft}%;width:${gradWidth}%;background:linear-gradient(to right, ${ph.currentSlotColor}, ${ph.nextSlotColor});z-index:3;pointer-events:none;opacity:1;"></div>${fire}`;
     }).join("");
@@ -431,8 +445,8 @@ class HestiaScheduleDayRow extends HTMLElement {
     let timeIndicator = "";
     if (this._isToday) {
       const nowPct = (serverMinutesNow() / TOTAL_MINS * 100).toFixed(2);
-      const fireIcon = this._heatingOn
-        ? `<div style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);line-height:0;filter:drop-shadow(0 0 2px rgba(0,0,0,.8)) drop-shadow(0 0 4px rgba(0,0,0,.4));"><ha-icon icon="mdi:fire" style="--mdc-icon-size:16px;color:var(--error-color,#ef5350);"></ha-icon></div>`
+      const fireIcon = this._action === "heating" || this._action === "cooling"
+        ? `<div style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);line-height:0;filter:drop-shadow(0 0 2px rgba(0,0,0,.8)) drop-shadow(0 0 4px rgba(0,0,0,.4));">${actionIcon(this._action === "cooling", 16)}</div>`
         : "";
       timeIndicator = `<div class="now-needle" style="position:absolute;top:-1px;bottom:-1px;left:${nowPct}%;width:2px;background:var(--primary-color,#03a9f4);z-index:6;border-radius:1px;box-shadow:0 0 3px var(--primary-color,#03a9f4);overflow:visible;">${fireIcon}</div>`;
     }
@@ -478,13 +492,14 @@ class HestiaScheduleEditor extends HTMLElement {
       const l = (start/TOTAL_MINS*100).toFixed(2);
       const w = ((end-start)/TOTAL_MINS*100).toFixed(2);
       const divider = i > 0 ? "border-left:2px solid var(--card-background-color,#1c1c1c);" : "";
-      return `<div style="position:absolute;top:0;height:100%;left:${l}%;width:${w}%;background:${slotColor(slot, this._zone?.preset_temperatures)};${divider}box-sizing:border-box;"></div>`;
+      return `<div style="position:absolute;top:0;height:100%;left:${l}%;width:${w}%;background:${slotColor(slot, this._zone)};${divider}box-sizing:border-box;"></div>`;
     }).join("");
   }
 
   _render() {
     if (!this._day || !this._zone) return;
     const sorted = this._sortedSlots();
+    const twoTargets = hasTwoTargets(this._zone);
     const inputStyle = "padding:4px 6px;border-radius:4px;border:1px solid var(--divider-color,#555);background:var(--card-background-color,#1c1c1c);color:var(--primary-text-color);";
 
     const headerHtml = `
@@ -497,13 +512,14 @@ class HestiaScheduleEditor extends HTMLElement {
 
     const slotsHtml = sorted.map((slot, i) => {
       const isPreset = slot.preset != null;
-      const color = slotColor(slot, this._zone.preset_temperatures);
+      const color = slotColor(slot, this._zone);
       const presetOpts = presetOptions(this._zone, slot.preset);
       const canToggle = isPreset || defaultPreset(this._zone, "home") != null;
 
       const valHtml = isPreset
         ? `<div style="display:inline-flex;align-items:center;gap:4px;">${presetIcon(slot.preset,18,"var(--primary-text-color)")}<select data-idx="${i}" data-field="preset" style="${inputStyle}">${presetOpts}</select></div>`
-        : `<input type="number" data-idx="${i}" data-field="temperature" value="${slot.temperature??20}" min="5" max="30" step="0.5" style="width:72px;${inputStyle}">`;
+        : `<input type="number" data-idx="${i}" data-field="temperature" value="${slot.temperature??20}" min="5" max="30" step="0.5" title="${twoTargets ? "Heat below" : "Target temperature"}" style="width:${twoTargets ? 56 : 72}px;${inputStyle}">${twoTargets
+          ? `<span>–</span><input type="number" data-idx="${i}" data-field="temperature_high" value="${slot.temperature_high ?? ""}" min="5" max="35" step="0.5" placeholder="cool" title="Cool above (optional)" style="width:56px;${inputStyle}">` : ""}`;
 
       const toggleLabel = isPreset ? "°C" : "Preset";
       const toggleTitle = isPreset ? "Switch to direct temperature" : "Switch to preset mode";
@@ -597,13 +613,21 @@ class HestiaScheduleEditor extends HTMLElement {
       const v = parseFloat(t.value);
       if (isNaN(v)) { t.value = slot.temperature ?? 20; return; }
       slot.temperature = v;
+      if (slot.temperature_high != null && slot.temperature_high < v) {
+        slot.temperature_high = v; this._slots[actual] = slot; this._render(); return;
+      }
+    }
+    else if (field === "temperature_high") {
+      const v = parseFloat(t.value);
+      slot.temperature_high = isNaN(v) ? null : Math.max(v, slot.temperature ?? v);
+      if (slot.temperature_high !== v) t.value = slot.temperature_high ?? "";
     }
     else if (field === "preset") slot.preset = t.value;
     else if (field === "preemptable") { slot.preemptable = t.checked; this._slots[actual]=slot; this._render(); return; }
     else if (field === "preempt_lead_minutes") { slot.preempt_lead_minutes = parseInt(t.value) || 15; this._slots[actual]=slot; return; }
     this._slots[actual] = slot;
     const swatches = this.querySelectorAll("[style*='width:12px']");
-    if (swatches[idx]) swatches[idx].style.background = slotColor(slot, this._zone.preset_temperatures);
+    if (swatches[idx]) swatches[idx].style.background = slotColor(slot, this._zone);
     const tl = this.querySelector("[style*='position:relative;height:28px']");
     if (tl) tl.innerHTML = this._renderTimeline();
   }
@@ -634,9 +658,9 @@ class HestiaScheduleEditor extends HTMLElement {
       if (s.preset != null) this._slots[actual] = {
         ...s,
         preset: null,
-        temperature: resolveTemp(s, this._zone?.preset_temperatures),
+        temperature: resolveTemp(s, this._zone),
       };
-      else this._slots[actual] = {...s, temperature: null, preset: defaultPreset(this._zone, "home")};
+      else this._slots[actual] = {...s, temperature: null, temperature_high: null, preset: defaultPreset(this._zone, "home")};
       this._render();
     }
   }
@@ -784,9 +808,11 @@ class HestiaScheduleCard extends HTMLElement {
     const holidayValueControl = holidayIsPreset
       ? `<select id="holiday-target-preset" style="padding:3px 5px;border-radius:5px;border:1px solid var(--divider-color,#555);background:var(--card-background-color,#1c1c1c);color:var(--primary-text-color);">${holidayPresetOptions}</select>`
       : `<input id="holiday-target-temperature" type="number" value="${holidayTarget.temperature ?? 12}" min="5" max="30" step="0.5" style="width:58px;padding:3px 5px;border-radius:5px;border:1px solid var(--divider-color,#555);background:var(--card-background-color,#1c1c1c);color:var(--primary-text-color);">`;
+    const holidayHighControl = !holidayIsPreset && hasTwoTargets(zone)
+      ? `<span>–</span><input id="holiday-target-high" type="number" value="${holidayTarget.temperature_high ?? ""}" min="5" max="35" step="0.5" placeholder="cool" title="Cool above (optional)" style="width:58px;padding:3px 5px;border-radius:5px;border:1px solid var(--divider-color,#555);background:var(--card-background-color,#1c1c1c);color:var(--primary-text-color);">` : "";
     const holidayControl = zone
       ? `<div style="display:inline-flex;align-items:center;gap:5px;margin-right:auto;font-size:.8em;">
-          <span>Holiday mode:</span>${holidayValueControl}
+          <span>Holiday mode:</span>${holidayValueControl}${holidayHighControl}
           ${holidayCanToggle ? `<button id="holiday-target-toggle" title="Switch between preset and direct temperature" style="font-size:.9em;padding:2px 7px;border:1px solid var(--divider-color,#555);border-radius:10px;background:none;color:var(--primary-text-color);cursor:pointer;">→ ${holidayIsPreset ? "°C" : "Preset"}</button>` : ""}
         </div>` : "";
     const holidayUntilValue = dateTimeLocalValue(holiday?.active ? holiday.until : null);
@@ -820,7 +846,7 @@ class HestiaScheduleCard extends HTMLElement {
 
     if (zone) {
       const climateState = this._hass?.states?.[zone.climate_entity];
-      const heating = climateState?.attributes?.hvac_action === "heating";
+      const action = climateState?.attributes?.hvac_action;
       this.querySelectorAll("hestia-day-row").forEach(el => {
         el.zone = zone;
         el.day = el.dataset.day;
@@ -828,7 +854,7 @@ class HestiaScheduleCard extends HTMLElement {
         el.disabled = !zone.enabled;
         el.holiday = zone.holiday;
         el.preheat = this._buildPreheatInfos(zone, el.dataset.day);
-        if (el.dataset.today === "true") el.heatingOn = heating;
+        if (el.dataset.today === "true") el.action = action;
       });
     }
 
@@ -845,7 +871,7 @@ class HestiaScheduleCard extends HTMLElement {
     const row = this.querySelector(`hestia-day-row[data-day="${today}"]`);
     if (!row) return;
     const climateState = this._hass?.states?.[zone.climate_entity];
-    row.heatingOn = climateState?.attributes?.hvac_action === "heating";
+    row.action = climateState?.attributes?.hvac_action;
   }
 
   _activeSlotAt(zone, day, atMinutes) {
@@ -877,14 +903,14 @@ class HestiaScheduleCard extends HTMLElement {
     if (!piece) return null;
 
     const curSlot = this._activeSlotAt(zone, start.weekday, startMins) ?? nxtSlot;
-    const fromTemp = resolveTemp(curSlot, zone.preset_temperatures);
-    const toTemp = resolveTemp(nxtSlot, zone.preset_temperatures);
+    const fromTemp = resolveTemp(curSlot, zone);
+    const toTemp = resolveTemp(nxtSlot, zone);
     const colorAt = fraction => tempColor(fromTemp + (toTemp - fromTemp) * fraction);
     return {
       active: true,
       startMinutes: piece.startMinutes, endMinutes: piece.endMinutes, showFire: piece.showFire,
       currentSlotColor: colorAt(piece.fromFraction), nextSlotColor: colorAt(piece.toFraction),
-      targetDay, targetSlotTime: marker.target_slot_time,
+      targetDay, targetSlotTime: marker.target_slot_time, cooling: !!marker.cooling,
     };
   }
 
@@ -940,14 +966,19 @@ class HestiaScheduleCard extends HTMLElement {
         await this._ws("set_holiday_target", {zone_id: activeZone.zone_id, preset: e.target.value});
       } catch {}
     });
-    this.querySelector("#holiday-target-temperature")?.addEventListener("change", async e => {
+    const holidayLow = this.querySelector("#holiday-target-temperature");
+    const holidayHigh = this.querySelector("#holiday-target-high");
+    const saveHolidayTemperatures = async () => {
       if (!activeZone) return;
-      const temperature = Number(e.target.value);
-      if (!Number.isFinite(temperature)) return;
-      try {
-        await this._ws("set_holiday_target", {zone_id: activeZone.zone_id, temperature});
-      } catch {}
-    });
+      const temperature = parseFloat(holidayLow.value);
+      if (isNaN(temperature)) return;
+      const request = {zone_id: activeZone.zone_id, temperature};
+      const high = parseFloat(holidayHigh?.value);
+      if (!isNaN(high)) request.temperature_high = Math.max(high, temperature);
+      try { await this._ws("set_holiday_target", request); } catch {}
+    };
+    holidayLow?.addEventListener("change", saveHolidayTemperatures);
+    holidayHigh?.addEventListener("change", saveHolidayTemperatures);
     this.querySelector("#holiday-target-toggle")?.addEventListener("click", async () => {
       if (!activeZone) return;
       const target = activeZone.holiday_target ?? {preset:"away"};
@@ -1018,4 +1049,10 @@ window.customCards.push({
   name: "Hestia Schedule Card",
   description: "Nest-style weekly heating schedule with learning thermostat",
   preview: true,
+  // Offered in the card picker for this integration's own sensors (HA 2026.6+).
+  getEntitySuggestion: (hass, entityId) => {
+    const zoneId = hass.states?.[entityId]?.attributes?.zone_id;
+    if (hass.entities?.[entityId]?.platform !== DOMAIN || !zoneId) return null;
+    return {config: {type: "custom:hestia-schedule-card", zone_id: zoneId}};
+  },
 });

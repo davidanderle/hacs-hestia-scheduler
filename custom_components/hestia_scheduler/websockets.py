@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import voluptuous as vol
 
-from homeassistant.components import websocket_api
 from homeassistant.components.websocket_api import decorators, async_register_command
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -109,6 +108,7 @@ async def ws_enable_zone(hass: HomeAssistant, connection, msg) -> None:
         vol.Required(ATTR_ZONE_ID): str,
         vol.Exclusive("preset", "target"): str,
         vol.Exclusive("temperature", "target"): vol.Coerce(float),
+        vol.Optional("temperature_high"): vol.Any(None, vol.Coerce(float)),
     }
 )
 @decorators.async_response
@@ -118,7 +118,9 @@ async def ws_set_holiday_target(hass: HomeAssistant, connection, msg) -> None:
         return
     try:
         await zone.async_set_holiday_target(
-            preset=msg.get("preset"), temperature=msg.get("temperature")
+            preset=msg.get("preset"),
+            temperature=msg.get("temperature"),
+            temperature_high=msg.get("temperature_high"),
         )
     except ValueError as err:
         connection.send_error(msg["id"], "invalid_data", str(err))
@@ -174,9 +176,7 @@ def ws_subscribe(hass: HomeAssistant, connection, msg) -> None:
 
     @callback
     def _on_update(zone_id: str) -> None:
-        connection.send_message(
-            websocket_api.event_message(msg["id"], {ATTR_ZONE_ID: zone_id})
-        )
+        connection.send_event(msg["id"], {ATTR_ZONE_ID: zone_id})
 
     connection.subscriptions[msg["id"]] = async_dispatcher_connect(
         hass, SIGNAL_ZONES_UPDATED, _on_update

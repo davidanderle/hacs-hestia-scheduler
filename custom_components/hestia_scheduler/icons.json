@@ -1,0 +1,67 @@
+{
+  "entity": {
+    "sensor": {
+      "schedule": {
+        "default": "mdi:calendar-clock"
+      },
+      "preheat": {
+        "default": "mdi:radiator-disabled",
+        "state": {
+          "preheating": "mdi:radiator",
+          "precooling": "mdi:snowflake",
+          "scheduled": "mdi:radiator-off"
+        }
+      },
+      "next_preheat": {
+        "default": "mdi:radiator"
+      },
+      "base_heat_rate": {
+        "default": "mdi:thermometer-chevron-up"
+      },
+      "loss_factor": {
+        "default": "mdi:snowflake-thermometer"
+      }
+    }
+  },
+  "services": {
+    "set_zone_schedule": {
+      "service": "mdi:calendar-edit"
+    },
+    "enable_zone": {
+      "service": "mdi:calendar-check"
+    },
+    "disable_zone": {
+      "service": "mdi:calendar-remove"
+    },
+    "skip_next_transition": {
+      "service": "mdi:debug-step-over"
+    },
+    "rename_zone": {
+      "service": "mdi:rename-box"
+    },
+    "set_holiday": {
+      "service": "mdi:palm-tree"
+    },
+    "clear_holiday": {
+      "service": "mdi:home-import-outline"
+    },
+    "set_zone_holiday_target": {
+      "service": "mdi:thermometer"
+    },
+    "set_thermal_parameters": {
+      "service": "mdi:tune"
+    },
+    "reset_thermal_parameters": {
+      "service": "mdi:restore"
+    },
+    "clear_heat_history": {
+      "service": "mdi:delete-clock"
+    },
+    "set_preset_temperature": {
+      "service": "mdi:thermometer-plus"
+    },
+    "remove_preset_temperature": {
+      "service": "mdi:thermometer-minus"
+    }
+  }
+}

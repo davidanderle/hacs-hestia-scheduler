@@ -27,10 +27,16 @@ PYTHON_WEEKDAY_MAP = {
 }
 
 # -------------------------------------------------------------------
+# What a thermostat does; the names are Home Assistant's HVAC modes
+# -------------------------------------------------------------------
+HEAT = "heat"
+COOL = "cool"
+
+# -------------------------------------------------------------------
 # Presets
 # -------------------------------------------------------------------
 PRESET_NONE = "none"
-# Used only while the climate entity does not publish its own preset_modes.
+# Used only until the climate entity has reported what it supports.
 FALLBACK_PRESETS = ["home", "away", "eco", "sleep", "boost", "comfort"]
 
 # -------------------------------------------------------------------
@@ -48,8 +54,10 @@ CONF_ZONES = "zones"  # version 1 only: every zone in a single entry
 # Thermal model
 # -------------------------------------------------------------------
 DEFAULT_HEAT_RATE_UNDERFLOOR = 0.5   # C/hr (underfloor heating, slow)
-DEFAULT_LOSS_FACTOR = 0.03           # fraction reduction per degree C outside below ref
+DEFAULT_COOL_RATE = 1.0              # C/hr (air conditioning), until it is learned
+DEFAULT_LOSS_FACTOR = 0.03           # fraction reduction per degree C outside beyond ref
 REF_OUTSIDE_TEMP = 10.0              # C, outside temperature at which base_heat_rate applies
+REF_OUTSIDE_TEMP_COOLING = 25.0      # C, the same for the cooling rate
 DEFAULT_MIN_LEAD_MINUTES = 5         # never pre-heat less than 5 minutes early
 DEFAULT_MAX_LEAD_MINUTES = 240       # cap at 4 hours
 PREHEAT_SAFETY_FACTOR = 1.10         # lead-time margin; a fit is unbiased, so
@@ -60,13 +68,27 @@ PREHEAT_TARGET_TOLERANCE = 0.3       # °C — treat target as reached when with
                                      # of the setpoint; accounts for PID controller
                                      # asymptotic approach / hysteresis
 # -------------------------------------------------------------------
+# Holiday mode on a thermostat without the preset chosen for it
+# -------------------------------------------------------------------
+HOLIDAY_FALLBACK_LOW = 12.0          # °C: heat below this
+HOLIDAY_FALLBACK_HIGH = 30.0         # °C: cool above this
+
+# -------------------------------------------------------------------
+# Thermostat commands
+# -------------------------------------------------------------------
+COMMAND_RETRY_SECONDS = 60           # until it succeeds or a later change replaces it
+
+# -------------------------------------------------------------------
 # Preemption defaults
 # -------------------------------------------------------------------
 DEFAULT_PREEMPT_LEAD_MINUTES = 15
 
 # -------------------------------------------------------------------
-# MQTT topics
+# MQTT (optional: notifications, and Holiday mode from a second server)
 # -------------------------------------------------------------------
+MQTT_DOMAIN = "mqtt"
+ISSUE_MQTT_REQUIRED = "mqtt_required"
+MQTT_HELP_URL = "https://github.com/davidanderle/hacs-hestia-scheduler#notifications"
 MQTT_TOPIC_PREEMPT = "hestia/scheduler/{zone_id}/preempt"
 MQTT_TOPIC_PREEMPT_RESPONSE = "hestia/scheduler/{zone_id}/preempt/response"
 MQTT_TOPIC_TRANSITION = "hestia/scheduler/{zone_id}/transition"
@@ -102,15 +124,18 @@ ATTR_ENABLED = "enabled"
 ATTR_DAYS = "days"
 ATTR_TIME = "time"
 ATTR_TEMPERATURE = "temperature"
+ATTR_TEMPERATURE_HIGH = "temperature_high"
 ATTR_PRESET = "preset"
 ATTR_PREEMPTABLE = "preemptable"
 ATTR_PREEMPT_LEAD_MINUTES = "preempt_lead_minutes"
 ATTR_THERMAL = "thermal"
+ATTR_COOLING = "cooling"
 ATTR_BASE_HEAT_RATE = "base_heat_rate"
 ATTR_LOSS_FACTOR = "loss_factor"
 ATTR_HEAT_HISTORY = "history"
 ATTR_PREHEAT_MARKERS = "preheat_markers"
 ATTR_SHUTDOWN_TIME = "shutdown_time"
+ATTR_UNAPPLIED_ZONES = "unapplied_zones"
 ATTR_ZONES = "zones"
 
 # Preset temperature mapping (learned / user-configured)

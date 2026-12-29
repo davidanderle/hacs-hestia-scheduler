@@ -4,11 +4,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from homeassistant.components.http import StaticPathConfig
-from homeassistant.components.mqtt import async_wait_for_mqtt_client
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.typing import ConfigType
@@ -50,9 +48,6 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: HestiaConfigEntry) -> bool:
     """Set up one heating zone."""
-    if not await async_wait_for_mqtt_client(hass):
-        raise ConfigEntryNotReady("The MQTT integration is not available")
-
     hub = hass.data[DATA_HUB]
     zone_id = entry.data[ATTR_ZONE_ID]
     settings = {**entry.data, **entry.options}

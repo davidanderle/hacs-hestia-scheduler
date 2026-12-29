@@ -21,9 +21,12 @@ from homeassistant.helpers import (
 
 from .const import (
     ATTR_ZONE_ID,
+    COOL,
+    DEFAULT_COOL_RATE,
     DEFAULT_HEAT_RATE_UNDERFLOOR,
     DEFAULT_LOSS_FACTOR,
     DOMAIN,
+    HEAT,
     SERVICE_CLEAR_HEAT_HISTORY,
     SERVICE_CLEAR_HOLIDAY,
     SERVICE_DISABLE_ZONE,
@@ -116,6 +119,7 @@ def async_register_services(hass: HomeAssistant) -> None:
             await zone.async_set_holiday_target(
                 preset=call.data.get("preset"),
                 temperature=call.data.get("temperature"),
+                temperature_high=call.data.get("temperature_high"),
             )
         except ValueError as err:
             raise ServiceValidationError(str(err)) from err
@@ -130,20 +134,26 @@ def async_register_services(hass: HomeAssistant) -> None:
             raise ServiceValidationError(
                 "Provide base_heat_rate, loss_factor, or both"
             )
-        _update_thermal(_zone(call), changes)
+        zone = _zone(call)
+        _update_thermal(zone, call.data["mode"], changes)
+        zone.async_publish()
 
     async def _reset_thermal_parameters(call: ServiceCall) -> None:
-        _update_thermal(_zone(call), {
-            "base_heat_rate": DEFAULT_HEAT_RATE_UNDERFLOOR,
-            "loss_factor": DEFAULT_LOSS_FACTOR,
-        })
-
-    def _update_thermal(zone: HestiaZoneCoordinator, changes: dict) -> None:
-        store = zone.hub.store
-        store.async_update_thermal_params(
-            zone.zone_id, replace(store.zones[zone.zone_id].thermal, **changes)
-        )
+        zone = _zone(call)
+        for mode, rate in (
+            (HEAT, DEFAULT_HEAT_RATE_UNDERFLOOR), (COOL, DEFAULT_COOL_RATE)
+        ):
+            _update_thermal(zone, mode, {
+                "base_heat_rate": rate, "loss_factor": DEFAULT_LOSS_FACTOR,
+            })
         zone.async_publish()
+
+    def _update_thermal(zone: HestiaZoneCoordinator, mode: str, changes: dict) -> None:
+        store = zone.hub.store
+        params = store.zones[zone.zone_id].thermal_for(mode)
+        store.async_update_thermal_params(
+            zone.zone_id, replace(params, **changes), mode
+        )
 
     async def _clear_heat_history(call: ServiceCall) -> None:
         zone = _zone(call)
@@ -157,13 +167,16 @@ def async_register_services(hass: HomeAssistant) -> None:
         except ValueError as err:
             raise ServiceValidationError(str(err)) from err
         zone.hub.thermal.set_preset_temperature(
-            zone.zone_id, call.data["preset"], call.data["temperature"]
+            zone.zone_id, call.data["preset"], call.data["temperature"],
+            call.data["mode"],
         )
         zone.async_publish()
 
     async def _remove_preset_temperature(call: ServiceCall) -> None:
         zone, preset = _zone(call), call.data["preset"]
-        if not zone.hub.thermal.remove_preset_temperature(zone.zone_id, preset):
+        if not zone.hub.thermal.remove_preset_temperature(
+            zone.zone_id, preset, call.data["mode"]
+        ):
             raise ServiceValidationError(
                 f"Zone {zone.zone_id!r} has no stored temperature for preset {preset!r}"
             )
@@ -171,6 +184,8 @@ def async_register_services(hass: HomeAssistant) -> None:
 
     def _between(low: float, high: float) -> vol.All:
         return vol.All(vol.Coerce(float), vol.Range(min=low, max=high))
+
+    mode_field = {vol.Optional("mode", default=HEAT): vol.In((HEAT, COOL))}
 
     for service, handler, schema in (
         (SERVICE_SET_ZONE_SCHEDULE, _set_schedule, ZONE_SCHEMA.extend({
@@ -188,21 +203,24 @@ def async_register_services(hass: HomeAssistant) -> None:
             ZONE_SCHEMA.extend({
                 vol.Exclusive("preset", "holiday_target"): cv.string,
                 vol.Exclusive("temperature", "holiday_target"): vol.Coerce(float),
+                vol.Optional("temperature_high"): vol.Coerce(float),
             }),
             cv.has_at_least_one_key("preset", "temperature"),
         )),
         (SERVICE_SET_THERMAL_PARAMETERS, _set_thermal_parameters, ZONE_SCHEMA.extend({
+            **mode_field,
             vol.Optional("base_heat_rate"): _between(BASE_RATE_MIN, BASE_RATE_MAX),
             vol.Optional("loss_factor"): _between(LOSS_FACTOR_MIN, LOSS_FACTOR_MAX),
         })),
         (SERVICE_RESET_THERMAL_PARAMETERS, _reset_thermal_parameters, ZONE_SCHEMA),
         (SERVICE_CLEAR_HEAT_HISTORY, _clear_heat_history, ZONE_SCHEMA),
         (SERVICE_SET_PRESET_TEMPERATURE, _set_preset_temperature, ZONE_SCHEMA.extend({
+            **mode_field,
             vol.Required("preset"): cv.string,
             vol.Required("temperature"): _between(5, 30),
         })),
         (SERVICE_REMOVE_PRESET_TEMPERATURE, _remove_preset_temperature,
-         ZONE_SCHEMA.extend({vol.Required("preset"): cv.string})),
+         ZONE_SCHEMA.extend({**mode_field, vol.Required("preset"): cv.string})),
     ):
         hass.services.async_register(DOMAIN, service, handler, schema=schema)
 

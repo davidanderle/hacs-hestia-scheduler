@@ -31,6 +31,7 @@ from .const import (
     DEFAULT_HEAT_RATE_UNDERFLOOR,
     DOMAIN,
 )
+from .mqtt_handler import mqtt_entries
 from .store import normalise_zone_id
 from .thermal_model import BASE_RATE_MAX, BASE_RATE_MIN
 
@@ -63,6 +64,8 @@ class HestiaSchedulerConfigFlow(ConfigFlow, domain=DOMAIN):
 
     VERSION = 2
 
+    _mqtt_checked = False
+
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> HestiaSchedulerOptionsFlow:
@@ -71,6 +74,11 @@ class HestiaSchedulerConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
+        if not self._mqtt_checked and not self._async_current_entries():
+            self._mqtt_checked = True
+            if not mqtt_entries(self.hass):
+                return await self.async_step_no_mqtt()
+
         errors: dict[str, str] = {}
         if user_input is not None:
             try:
@@ -90,6 +98,14 @@ class HestiaSchedulerConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=self.add_suggested_values_to_schema(ZONE_SCHEMA, user_input),
             errors=errors,
         )
+
+    async def async_step_no_mqtt(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Before the first zone: say what does not work without MQTT."""
+        if user_input is not None:
+            return await self.async_step_user()
+        return self.async_show_form(step_id="no_mqtt")
 
     async def async_step_import(self, import_data: dict[str, Any]) -> ConfigFlowResult:
         """Create an entry for a zone from the former single entry."""

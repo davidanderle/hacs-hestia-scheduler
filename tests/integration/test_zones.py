@@ -12,10 +12,9 @@ import pytest
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_mqtt_message,
-    async_fire_time_changed,
 )
 
-from conftest import DOMAIN, STORAGE_KEY
+from conftest import DOMAIN, STORAGE_KEY, advance
 
 SUFFIXES = ("schedule", "preheat", "next_preheat", "base_heat_rate", "loss_factor")
 MONDAY = datetime(2026, 11, 23, tzinfo=timezone.utc)
@@ -103,12 +102,6 @@ async def add_zone(hass, zone_id="bedroom", name="Bedroom", days=WEEK, **extra):
 
 async def call(hass, service, **data):
     await hass.services.async_call(DOMAIN, service, data, blocking=True)
-    await hass.async_block_till_done()
-
-
-async def advance(hass, freezer, to):
-    freezer.move_to(to)
-    async_fire_time_changed(hass, to)
     await hass.async_block_till_done()
 
 
@@ -303,7 +296,7 @@ async def test_removing_a_zone_deletes_only_its_data(hass, hass_storage):
     assert hass.states.get("sensor.hestia_bedroom_schedule").state in ("home", "eco", "sleep")
 
 
-async def test_reloading_the_only_zone_restores_mqtt_and_scheduling(hass, mqtt_mock):
+async def test_reloading_the_only_zone_restores_mqtt_and_scheduling(hass):
     entry = await add_zone(hass)
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()

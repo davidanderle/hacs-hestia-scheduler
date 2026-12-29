@@ -43,7 +43,8 @@ def test_startup_without_room_temp_plans_after_first_report(modules, armed):
 
     # First real report: 18 °C room, Home = 20 °C → 120 min at 1 °C/h × 1.10.
     hass.states.values["climate.bedroom"] = FakeState(
-        current_temperature=18.0, home_temp=20.0, eco_temp=16.0
+        current_temperature=18.0, home_temp=20.0, eco_temp=16.0,
+        preset_modes=["none", "home", "eco"],
     )
     armed.clear()
     published = []

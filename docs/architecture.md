@@ -52,7 +52,20 @@ flowchart TB
     PID -- MQTT <--> PID_M
 ```
 
-A **single server** works too. It still needs the MQTT integration and a local broker, because the notifications and Holiday requests below use MQTT. Leave out the bridge configuration below: a bridge from a broker to itself duplicates messages.
+A **single server** works too, and without MQTT: the schedule, pre-heating, the card and Holiday mode do not use it. The phone automations below do, so for those add the MQTT integration and a local broker. Leave out the bridge configuration: a bridge from a broker to itself duplicates messages.
+
+## When MQTT is missing or down
+
+MQTT carries notifications and requests, never the heating itself.
+
+| Situation | What happens |
+|---|---|
+| MQTT is not set up | The setup of the first zone says what will not work. A repair issue appears once a slot has a bell |
+| MQTT is added, reloaded or removed later | The scheduler follows by itself; no restart is needed |
+| The broker is down before a change | No notification is sent and the change goes ahead on time |
+| The broker comes back | The retained state is published again |
+
+Server 1 can only tell whether MQTT is set up and connected on its own side. It cannot see whether the bridge or the automations on Server 2 are listening, so test those with a bell slot a few minutes ahead.
 
 ## Physical thermostats as inputs and thermometers
 
@@ -114,6 +127,8 @@ Each zone is one config entry. All zones share one hub, which owns the storage, 
 |--------|------|
 | `hub.py` | Starts the shared parts with the first zone and stops them with the last |
 | `scheduler_engine.py` | One timer per zone: slot changes, pre-heats, Holiday mode, restart recovery |
+| `thermostat.py` | What a climate entity supports (heating, cooling, one target or two) and how to send it a slot |
+| `mqtt_handler.py` | Notifications, replies and Holiday requests; optional, and never raises into the engine |
 | `thermal_model.py` | Lead-time estimate and learning; see [thermal-model.md](thermal-model.md) |
 | `coordinator.py` | Pushes a snapshot of the zone to its sensors, and tells the card when to reload |
 | `store.py` | Schedules, learned data and card history in `.storage/hestia_scheduler.storage` |
@@ -160,17 +175,21 @@ Holiday requests are correlated through `holiday.last_request` in the retained `
 **`preempt`**
 
 ```json
-{"zone_id": "3", "name": "Study", "current_temp": 19.5, "current_preset": "home",
- "next_temp": null, "next_preset": "away", "scheduled_time": "08:30", "deadline_seconds": 900}
+{"zone_id": "3", "name": "Study",
+ "current_temp": 19.5, "current_temp_high": null, "current_preset": "home",
+ "next_temp": null, "next_temp_high": null, "next_preset": "away", "scheduled_time": "08:30", "deadline_seconds": 900}
 ```
 
 **`transition`**
 
 ```json
 {"zone_id": "3", "name": "Study", "event": "transition_executed", "user_responded": false,
- "new_temp": null, "new_preset": "away", "previous_temp": null, "previous_preset": "home",
+ "new_temp": null, "new_temp_high": null, "new_preset": "away",
+ "previous_temp": 20.0, "previous_temp_high": null, "previous_preset": "home",
  "rollback_available": true, "rollback_expires": "2026-01-01T14:30:00+00:00"}
 ```
+
+The `*_temp_high` values are only set for a target with two temperatures.
 
 ## Server 2 automations
 

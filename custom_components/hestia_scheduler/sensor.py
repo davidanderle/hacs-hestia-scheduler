@@ -12,18 +12,20 @@ from homeassistant.components.sensor import (
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 import homeassistant.util.dt as dt_util
 
-from .const import DOMAIN
+from .const import COOL, DOMAIN
 from .coordinator import HestiaConfigEntry, HestiaZoneCoordinator
+
+PARALLEL_UPDATES = 0  # everything is pushed by the coordinator
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: HestiaConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up the zone's sensors."""
     async_add_entities(
@@ -69,7 +71,6 @@ class HestiaScheduleSensor(_HestiaSensor):
     """The active preset or temperature."""
 
     _key = "schedule"
-    _attr_icon = "mdi:calendar-clock"
 
     @property
     def native_value(self) -> str:
@@ -78,7 +79,7 @@ class HestiaScheduleSensor(_HestiaSensor):
             return "disabled"
         if data.active_slot is None:
             return "idle"
-        return data.active_slot.preset or f"{data.active_slot.temperature}°C"
+        return data.active_slot.label
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -93,9 +94,11 @@ class HestiaScheduleSensor(_HestiaSensor):
         if not data.zone.enabled:
             return attrs
         attrs["preheating"] = data.preheating
+        attrs["applied"] = data.applied
         if data.next_slot is not None:
             attrs["next_preset"] = data.next_slot.preset
             attrs["next_temperature"] = data.next_slot.temperature
+            attrs["next_temperature_high"] = data.next_slot.temperature_high
             attrs["next_time"] = data.next_slot.time
             attrs["next_transition"] = _local_iso(data.next_transition_dt)
         return attrs
@@ -121,15 +124,8 @@ class HestiaPreHeatSensor(_HestiaSensor):
         if not data.zone.enabled:
             return "disabled"
         if data.preheating:
-            return "preheating"
+            return "precooling" if data.preheat_mode == COOL else "preheating"
         return "scheduled" if data.lead_minutes else "idle"
-
-    @property
-    def icon(self) -> str:
-        return {
-            "preheating": "mdi:radiator",
-            "scheduled": "mdi:radiator-off",
-        }.get(self.native_value, "mdi:radiator-disabled")
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -141,6 +137,7 @@ class HestiaPreHeatSensor(_HestiaSensor):
             delta = data.target_temp - data.current_temp
         return {
             "zone_id": data.zone.zone_id,
+            "mode": data.mode,
             "target_slot_time": data.target_slot.time if data.target_slot else None,
             "resolved_target_temp": data.target_temp,
             "current_room_temp": _rounded(data.current_temp),
@@ -161,7 +158,6 @@ class HestiaNextPreHeatSensor(_HestiaSensor):
     """
 
     _key = "next_preheat"
-    _attr_icon = "mdi:radiator"
     _attr_device_class = SensorDeviceClass.TIMESTAMP
 
     @property
@@ -179,6 +175,8 @@ class HestiaNextPreHeatSensor(_HestiaSensor):
             "target_slot_time": preheat.slot.time,
             "target_preset": preheat.slot.preset,
             "target_temperature": preheat.slot.temperature,
+            "target_temperature_high": preheat.slot.temperature_high,
+            "mode": preheat.mode,
             "target_transition": _local_iso(preheat.target_dt),
             "lead_minutes": preheat.lead_minutes,
             "holiday_return": preheat.holiday_return,
@@ -189,7 +187,6 @@ class HestiaBaseHeatRateSensor(_HestiaSensor):
     """Learned heat-up rate at the reference outside temperature."""
 
     _key = "base_heat_rate"
-    _attr_icon = "mdi:thermometer-chevron-up"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = "°C/h"
@@ -200,20 +197,25 @@ class HestiaBaseHeatRateSensor(_HestiaSensor):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        history = self.coordinator.data.zone.thermal.history
+        zone = self.coordinator.data.zone
+        history = zone.thermal.history
         last = history[-1] if history else None
-        return {
+        attrs = {
             "history_count": len(history),
             "last_event_at": last.timestamp if last else None,
             "last_event_completed": last.completed if last else None,
         }
+        if zone.cooling.history:
+            attrs["cooling_rate"] = round(zone.cooling.base_heat_rate, 4)
+            attrs["cooling_loss_factor"] = round(zone.cooling.loss_factor, 5)
+            attrs["cooling_history_count"] = len(zone.cooling.history)
+        return attrs
 
 
 class HestiaLossFactorSensor(_HestiaSensor):
     """Learned fractional heat-rate loss per °C below the reference."""
 
     _key = "loss_factor"
-    _attr_icon = "mdi:snowflake-thermometer"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_state_class = SensorStateClass.MEASUREMENT
 

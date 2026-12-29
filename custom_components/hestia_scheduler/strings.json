@@ -1,8 +1,12 @@
 {
   "config": {
     "step": {
+      "no_mqtt": {
+        "title": "MQTT is not set up",
+        "description": "The schedule, pre-heating, the card and Holiday mode work without MQTT.\n\nYou do need the MQTT integration, connected to a broker, for:\n- phone notifications before and after a change\n- a second Home Assistant server that sends those notifications or turns on Holiday mode\n\nYou can add it now or later; Hestia Scheduler starts using it by itself. Submit to continue without it."
+      },
       "user": {
-        "title": "Add a heating zone",
+        "title": "Add a zone",
         "description": "Each zone is a separate entry. Add another entry for each further zone.",
         "data": {
           "name": "Zone name",
@@ -60,75 +64,214 @@
     }
   },
   "services": {
-    "set_thermal_parameters": {
-      "name": "Set thermal parameters",
-      "description": "Set one or both learned thermal parameters for a zone.",
+    "set_zone_schedule": {
+      "name": "Set zone schedule",
+      "description": "Replaces one day of a zone's schedule.",
       "fields": {
         "zone_id": {
           "name": "Zone ID",
-          "description": "Identifier of the heating zone."
+          "description": "Identifier of the zone."
+        },
+        "day": {
+          "name": "Day",
+          "description": "Day of the week."
+        },
+        "slots": {
+          "name": "Slots",
+          "description": "List of slots. Each has a time (HH:MM) and either a temperature or a preset supported by the zone's thermostat. Optional: temperature_high (cool above this), preemptable and preempt_lead_minutes."
+        }
+      }
+    },
+    "enable_zone": {
+      "name": "Enable zone",
+      "description": "Turns a zone's schedule on.",
+      "fields": {
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Identifier of the zone."
+        }
+      }
+    },
+    "disable_zone": {
+      "name": "Disable zone",
+      "description": "Turns a zone's schedule off. The thermostat keeps its current setting.",
+      "fields": {
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Identifier of the zone."
+        }
+      }
+    },
+    "skip_next_transition": {
+      "name": "Skip next change",
+      "description": "Skips the next scheduled change of a zone once.",
+      "fields": {
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Identifier of the zone."
+        }
+      }
+    },
+    "rename_zone": {
+      "name": "Rename zone ID",
+      "description": "Changes the ID used in MQTT topics, actions and the card options, not the display name. The schedule, learned data and entities are kept. Update automations and dashboards that use the old ID.",
+      "fields": {
+        "zone_id": {
+          "name": "Current zone ID",
+          "description": "Current identifier of the zone."
+        },
+        "new_zone_id": {
+          "name": "New zone ID",
+          "description": "New identifier. Spaces become underscores; it must not contain /, + or #."
+        }
+      }
+    },
+    "set_holiday": {
+      "name": "Set Holiday mode",
+      "description": "Turns Holiday mode on until a return date and time. Disabled zones are not changed.",
+      "fields": {
+        "until": {
+          "name": "Return date/time",
+          "description": "ISO 8601 date and time. Use this or the return text, not both."
+        },
+        "until_text": {
+          "name": "Return text",
+          "description": "For example 3d, 2w, 36h, 28/11, 28/11 18:00 or 28/11/2026 18:00."
+        }
+      }
+    },
+    "clear_holiday": {
+      "name": "Clear Holiday mode",
+      "description": "Ends Holiday mode and resumes the schedule of every enabled zone at once."
+    },
+    "set_zone_holiday_target": {
+      "name": "Set zone Holiday target",
+      "description": "Sets the preset or temperature that a zone uses during Holiday mode.",
+      "fields": {
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Identifier of the zone."
+        },
+        "preset": {
+          "name": "Preset",
+          "description": "Use this or a temperature, not both."
+        },
+        "temperature": {
+          "name": "Temperature",
+          "description": "Use this or a preset, not both."
+        },
+        "temperature_high": {
+          "name": "Cool above",
+          "description": "With a temperature, for a thermostat that also cools: the temperature above which it cools."
+        }
+      }
+    },
+    "set_thermal_parameters": {
+      "name": "Set thermal parameters",
+      "description": "Sets one or both learned thermal parameters of a zone.",
+      "fields": {
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Identifier of the zone."
+        },
+        "mode": {
+          "name": "Mode",
+          "description": "Whether the value is for heating or for cooling. Default: heating."
         },
         "base_heat_rate": {
-          "name": "Base heat rate",
-          "description": "Heat-up rate in °C/hr (0.05–5.0)."
+          "name": "Base rate",
+          "description": "Heat-up rate at 10 °C outside, or cool-down rate at 25 °C outside."
         },
         "loss_factor": {
           "name": "Loss factor",
-          "description": "Outside-temperature correction factor (0.005–0.1)."
+          "description": "How much each degree of worse weather slows that down."
         }
       }
     },
     "reset_thermal_parameters": {
       "name": "Reset thermal parameters",
-      "description": "Reset base heat rate and loss factor to defaults while preserving history and preset temperatures.",
+      "description": "Returns the base rates and loss factors to their defaults. The history and preset temperatures are kept.",
       "fields": {
         "zone_id": {
           "name": "Zone ID",
-          "description": "Identifier of the heating zone."
+          "description": "Identifier of the zone."
         }
       }
     },
     "clear_heat_history": {
       "name": "Clear heat-up history",
-      "description": "Delete all stored heat-up learning events for a zone.",
+      "description": "Deletes the recorded heat-ups and cool-downs of a zone. The thermal parameters are kept.",
       "fields": {
         "zone_id": {
           "name": "Zone ID",
-          "description": "Identifier of the heating zone."
+          "description": "Identifier of the zone."
         }
       }
     },
     "set_preset_temperature": {
       "name": "Set stored preset temperature",
-      "description": "Set or replace a persisted preset-to-temperature mapping.",
+      "description": "Sets the temperature that a preset stands for in the pre-heat estimate.",
       "fields": {
         "zone_id": {
           "name": "Zone ID",
-          "description": "Identifier of the heating zone."
+          "description": "Identifier of the zone."
+        },
+        "mode": {
+          "name": "Mode",
+          "description": "Whether the value is for heating or for cooling. Default: heating."
         },
         "preset": {
           "name": "Preset",
-          "description": "Preset name to store."
+          "description": "Name of the thermostat's preset."
         },
         "temperature": {
           "name": "Temperature",
-          "description": "Stored target temperature in °C."
+          "description": "The preset's target temperature."
         }
       }
     },
     "remove_preset_temperature": {
       "name": "Remove stored preset temperature",
-      "description": "Remove a stale persisted preset-to-temperature mapping.",
+      "description": "Forgets a preset's stored temperature, so that it can be learned again.",
       "fields": {
         "zone_id": {
           "name": "Zone ID",
-          "description": "Identifier of the heating zone."
+          "description": "Identifier of the zone."
+        },
+        "mode": {
+          "name": "Mode",
+          "description": "Whether the value is for heating or for cooling. Default: heating."
         },
         "preset": {
           "name": "Preset",
-          "description": "Preset mapping to remove."
+          "description": "Name of the thermostat's preset."
         }
       }
+    }
+  },
+  "selector": {
+    "mode": {
+      "options": {
+        "heat": "Heating",
+        "cool": "Cooling"
+      }
+    },
+    "day": {
+      "options": {
+        "mon": "Monday",
+        "tue": "Tuesday",
+        "wed": "Wednesday",
+        "thu": "Thursday",
+        "fri": "Friday",
+        "sat": "Saturday",
+        "sun": "Sunday"
+      }
+    }
+  },
+  "issues": {
+    "mqtt_required": {
+      "title": "Notifications need MQTT",
+      "description": "These zones have a slot with a notification: {zones}. The MQTT integration is not set up, so no notification is sent and the change goes ahead without asking.\n\nAdd the MQTT integration on this server, or turn off the bell of these slots. If a second server sends your notifications, the MQTT bridge also needs a broker on this one."
     }
   }
 }

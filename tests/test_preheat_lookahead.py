@@ -214,6 +214,7 @@ class Slot:
     time: str
     preset: str | None = None
     temperature: float | None = None
+    temperature_high: float | None = None
     preemptable: bool = False
 
 

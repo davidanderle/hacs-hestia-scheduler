@@ -15,11 +15,13 @@ lead_minutes = (target − room) / rate × 60 × 1.10
 
 Without an outside sensor, 10 °C is assumed. The lead is at least 5 minutes and at most 4 hours; the return from Holiday mode has no upper limit.
 
+**Cooling** uses the same formula with a base rate and loss factor of its own, and the temperatures turned round: `room − target`, and `outside_temp − 25 °C`, because hot weather is what slows cooling down. The base rate starts at 1.0 °C/h.
+
 ## Learning
 
-A pre-heat is recorded when the room comes within 0.3 °C of the target. If it misses the target, tracking continues until the target is reached, the next slot begins or the thermostat is turned off, and the event is stored with `completed: false`. Both kinds count, because both measure a rate.
+A pre-heat is recorded when the room comes within 0.3 °C of the target. If it misses the target, tracking continues until the target is reached, the next slot begins or the thermostat is turned off or to another mode, and the event is stored with `completed: false`. Both kinds count, because both measure a rate.
 
-An event is rejected, with the reason in the log, if the room rose by less than 0.5 °C, if it took less than 5 minutes, or if the rate is outside 0.02–10 °C/h. The last 50 events are kept.
+An event is rejected, with the reason in the log, if the room warmed (or cooled) by less than 0.5 °C, if it took less than 5 minutes, or if the rate is outside 0.02–10 °C/h. The last 50 events are kept.
 
 **Base heat rate** is a moving average of the observed rates, corrected to 10 °C outside. Event *n* has weight `max(0.15, 1 / (n + 1))`: the first counts for 50 %, the second for 33 %, and from the sixth on each counts for 15 %. Range 0.05–5.0.
 
@@ -31,11 +33,11 @@ The [maintenance actions](../README.md#actions) set or reset both values.
 
 The plan is refreshed whenever the room or outside temperature changes, and the timer moves once the start differs by more than a minute.
 
-**Look-ahead.** All transitions that may need heat before the next one are considered, and the earliest start wins. With Eco at 16:00 and Home at 17:00, heating for Home can start before 16:00. The Eco slot then becomes active on schedule but does not interrupt the heating.
+**Look-ahead.** All transitions that may need heat before the next one are considered, and the earliest start wins. With Eco at 16:00 and Home at 17:00, heating for Home can start before 16:00. The Eco slot then becomes active on schedule but does not interrupt the heating. Heating and cooling are not mixed: the look-ahead ends at the first slot that needs the other one.
 
 **Unknown temperature.** After a restart the thermostat may not report a room temperature yet. No pre-heat is planned until it does (`lead_minutes` is `null`, not `0`). Scheduled slots still apply on time.
 
-**Preset temperatures** are read from the thermostat's `<preset>_temp` attributes if it has them, and otherwise learned when a preset is active.
+**Preset temperatures** are read from the thermostat's `<preset>_temp` attributes if it has them, and otherwise learned when a preset is active. Heating and cooling have separate ones.
 
 ## Bands on the card
 

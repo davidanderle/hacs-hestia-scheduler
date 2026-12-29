@@ -26,6 +26,9 @@ from .const import (
     SAVE_DELAY,
     HISTORY_RETENTION_DAYS,
     WEEKDAYS,
+    COOL,
+    HEAT,
+    DEFAULT_COOL_RATE,
     DEFAULT_HEAT_RATE_UNDERFLOOR,
     DEFAULT_LOSS_FACTOR,
     ATTR_ZONE_ID,
@@ -36,16 +39,19 @@ from .const import (
     ATTR_DAYS,
     ATTR_TIME,
     ATTR_TEMPERATURE,
+    ATTR_TEMPERATURE_HIGH,
     ATTR_PRESET,
     ATTR_PREEMPTABLE,
     ATTR_PREEMPT_LEAD_MINUTES,
     ATTR_THERMAL,
+    ATTR_COOLING,
     ATTR_BASE_HEAT_RATE,
     ATTR_LOSS_FACTOR,
     ATTR_HEAT_HISTORY,
     ATTR_PREHEAT_MARKERS,
     ATTR_PRESET_TEMPERATURES,
     ATTR_SHUTDOWN_TIME,
+    ATTR_UNAPPLIED_ZONES,
     ATTR_ZONES,
     ATTR_SLOT_OVERRIDES,
     ATTR_HOLIDAY,
@@ -74,17 +80,41 @@ class ScheduleSlot:
     preset: str | None = None            # preset name (home/away/eco/sleep/boost)
     preemptable: bool = False            # notify before this transition
     preempt_lead_minutes: int = DEFAULT_PREEMPT_LEAD_MINUTES
+    # Cool above this; without it ``temperature`` is the only target.
+    temperature_high: float | None = None
 
     def __post_init__(self):
         if self.temperature is None and self.preset is None:
             raise ValueError(f"Slot at {self.time} must specify either temperature or preset")
         if self.temperature is not None and self.preset is not None:
             raise ValueError(f"Slot at {self.time} cannot specify both temperature and preset")
+        if self.temperature_high is not None:
+            if self.temperature is None:
+                raise ValueError(f"Slot at {self.time}: temperature_high needs a temperature")
+            if self.temperature_high < self.temperature:
+                raise ValueError(
+                    f"Slot at {self.time}: temperature_high is below temperature"
+                )
+
+    @property
+    def label(self) -> str:
+        """The target as shown to the user."""
+        if self.preset is not None:
+            return self.preset
+        if self.temperature_high is not None:
+            return f"{self.temperature}–{self.temperature_high}°C"
+        return f"{self.temperature}°C"
+
+    def same_target(self, other: "ScheduleSlot") -> bool:
+        return (self.preset, self.temperature, self.temperature_high) == (
+            other.preset, other.temperature, other.temperature_high
+        )
 
     def to_dict(self) -> dict:
         return {
             ATTR_TIME: self.time,
             ATTR_TEMPERATURE: self.temperature,
+            ATTR_TEMPERATURE_HIGH: self.temperature_high,
             ATTR_PRESET: self.preset,
             ATTR_PREEMPTABLE: self.preemptable,
             ATTR_PREEMPT_LEAD_MINUTES: self.preempt_lead_minutes,
@@ -95,6 +125,7 @@ class ScheduleSlot:
         return cls(
             time=data[ATTR_TIME],
             temperature=data.get(ATTR_TEMPERATURE),
+            temperature_high=data.get(ATTR_TEMPERATURE_HIGH),
             preset=data.get(ATTR_PRESET),
             preemptable=data.get(ATTR_PREEMPTABLE, False),
             preempt_lead_minutes=data.get(ATTR_PREEMPT_LEAD_MINUTES, DEFAULT_PREEMPT_LEAD_MINUTES),
@@ -103,7 +134,7 @@ class ScheduleSlot:
 
 @dataclass
 class HeatUpEvent:
-    """A recorded heat-up event for the thermal model."""
+    """A recorded heat-up (or cool-down) event for the thermal model."""
     timestamp: str               # ISO format
     start_temp: float
     target_temp: float
@@ -129,6 +160,7 @@ class PreHeatMarker:
     reached_temp: float | None
     completed: bool = False
     tracking_ended_at: str | None = None
+    cooling: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -154,6 +186,7 @@ class PreHeatMarker:
                 if data.get("tracking_ended_at") is not None
                 else None
             ),
+            cooling=bool(data.get("cooling", False)),
         )
 
 
@@ -197,8 +230,8 @@ class HolidayConfig:
 
 @dataclass
 class ZoneThermalParams:
-    """Per-zone thermal model parameters."""
-    base_heat_rate: float = DEFAULT_HEAT_RATE_UNDERFLOOR   # C/hr at REF_OUTSIDE_TEMP
+    """Per-zone thermal model parameters, for heating or for cooling."""
+    base_heat_rate: float = DEFAULT_HEAT_RATE_UNDERFLOOR   # C/hr at the reference outside temp
     loss_factor: float = DEFAULT_LOSS_FACTOR
     history: list[HeatUpEvent] = field(default_factory=list)
     preset_temperatures: dict[str, float] = field(default_factory=dict)
@@ -236,6 +269,9 @@ class ZoneConfig:
     enabled: bool = True
     days: dict[str, list[ScheduleSlot]] = field(default_factory=dict)
     thermal: ZoneThermalParams = field(default_factory=ZoneThermalParams)
+    cooling: ZoneThermalParams = field(
+        default_factory=lambda: ZoneThermalParams(base_heat_rate=DEFAULT_COOL_RATE)
+    )
     # Tracks slots that were skipped or rolled back this week.
     # Key: "day:HH:MM", value: {"at": ISO timestamp, "restored_preset": str|None, "restored_temp": float|None}
     slot_overrides: dict[str, dict] = field(default_factory=dict)
@@ -254,6 +290,9 @@ class ZoneConfig:
             if day not in self.days:
                 self.days[day] = []
 
+    def thermal_for(self, mode: str) -> ZoneThermalParams:
+        return self.cooling if mode == COOL else self.thermal
+
     def to_dict(self) -> dict:
         return {
             ATTR_ZONE_ID: self.zone_id,
@@ -263,6 +302,7 @@ class ZoneConfig:
                 for day, slots in self.days.items()
             },
             ATTR_THERMAL: self.thermal.to_dict(),
+            ATTR_COOLING: self.cooling.to_dict(),
             ATTR_SLOT_OVERRIDES: self.slot_overrides,
             ATTR_PREHEAT_MARKERS: {
                 day: {
@@ -306,6 +346,9 @@ class ZoneConfig:
             enabled=data.get(ATTR_ENABLED, True),
             days=days,
             thermal=thermal,
+            cooling=ZoneThermalParams.from_dict(
+                {ATTR_BASE_HEAT_RATE: DEFAULT_COOL_RATE, **data.get(ATTR_COOLING, {})}
+            ),
             slot_overrides=data.get(ATTR_SLOT_OVERRIDES, {}),
             preheat_markers=markers,
             holiday_target=ScheduleSlot.from_dict(
@@ -401,15 +444,17 @@ def _normalise_slots(slots: list[dict]) -> list[ScheduleSlot]:
         seen.add(time_str)
         slot = dict(raw)
         slot[ATTR_TIME] = time_str
-        temp = slot.get(ATTR_TEMPERATURE)
-        if temp is not None:
+        for key in (ATTR_TEMPERATURE, ATTR_TEMPERATURE_HIGH):
+            temp = slot.get(key)
+            if temp is None:
+                continue
             try:
                 temp = float(temp)
             except (TypeError, ValueError) as err:
-                raise ValueError(f"Invalid temperature in {raw!r}") from err
+                raise ValueError(f"Invalid {key} in {raw!r}") from err
             if temp != temp:  # NaN
-                raise ValueError(f"Invalid temperature in {raw!r}")
-            slot[ATTR_TEMPERATURE] = temp
+                raise ValueError(f"Invalid {key} in {raw!r}")
+            slot[key] = temp
         out.append(ScheduleSlot.from_dict(slot))  # raises on preset/temperature conflicts
     out.sort(key=lambda s: s.time)
     return out
@@ -430,6 +475,8 @@ class ScheduleStorage:
         # with the zone until then, so an interrupted migration can resume.
         self._legacy: dict[str, dict] = {}
         self.shutdown_time: str | None = None
+        # Zones whose thermostat had not taken the active slot at shutdown.
+        self.unapplied_zones: list[str] = []
         self.holiday: HolidayConfig | None = None
         self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
 
@@ -464,6 +511,7 @@ class ScheduleStorage:
                     _LOGGER.error("Failed to load zone %s: %s", zone_data.get(ATTR_ZONE_ID), err)
 
             self.shutdown_time = data.get(ATTR_SHUTDOWN_TIME)
+            self.unapplied_zones = data.get(ATTR_UNAPPLIED_ZONES, [])
             holiday_data = data.get(ATTR_HOLIDAY)
             if holiday_data:
                 try:
@@ -495,6 +543,8 @@ class ScheduleStorage:
         }
         if self.shutdown_time:
             data[ATTR_SHUTDOWN_TIME] = self.shutdown_time
+            if self.unapplied_zones:
+                data[ATTR_UNAPPLIED_ZONES] = self.unapplied_zones
         if self.holiday:
             data[ATTR_HOLIDAY] = self.holiday.to_dict()
         return data
@@ -595,12 +645,16 @@ class ScheduleStorage:
         *,
         preset: str | None = None,
         temperature: float | None = None,
+        temperature_high: float | None = None,
     ) -> ZoneConfig:
         """Set the target used by an enabled zone during holiday mode."""
         target = ScheduleSlot(
             time="00:00",
             preset=preset,
             temperature=float(temperature) if temperature is not None else None,
+            temperature_high=(
+                float(temperature_high) if temperature_high is not None else None
+            ),
         )
         zone = self.zones[zone_id]
         updated = replace(zone, holiday_target=target)
@@ -634,52 +688,59 @@ class ScheduleStorage:
         return True
 
     @callback
-    def async_update_thermal_params(self, zone_id: str, thermal: ZoneThermalParams) -> None:
+    def async_update_thermal_params(
+        self, zone_id: str, thermal: ZoneThermalParams, mode: str = HEAT
+    ) -> None:
         zone = self.zones[zone_id]
-        self.zones[zone_id] = replace(zone, thermal=thermal)
+        key = ATTR_COOLING if mode == COOL else ATTR_THERMAL
+        self.zones[zone_id] = replace(zone, **{key: thermal})
         self.async_schedule_save()
 
     @callback
-    def async_append_heat_event(self, zone_id: str, event: HeatUpEvent) -> None:
+    def async_append_heat_event(
+        self, zone_id: str, event: HeatUpEvent, mode: str = HEAT
+    ) -> None:
         zone = self.zones.get(zone_id)
         if not zone:
             return
-        history = list(zone.thermal.history)
-        history.append(event)
-        if len(history) > MAX_HEAT_HISTORY:
-            history = history[-MAX_HEAT_HISTORY:]
-        self.async_update_thermal_params(zone_id, replace(zone.thermal, history=history))
+        params = zone.thermal_for(mode)
+        history = [*params.history, event][-MAX_HEAT_HISTORY:]
+        self.async_update_thermal_params(
+            zone_id, replace(params, history=history), mode
+        )
 
     @callback
     def async_clear_heat_history(self, zone_id: str) -> None:
-        """Remove every learned heat-up sample for a zone."""
+        """Remove every learned heat-up and cool-down sample for a zone."""
         zone = self.zones[zone_id]
-        self.async_update_thermal_params(
-            zone_id, replace(zone.thermal, history=[])
-        )
+        for mode in (HEAT, COOL):
+            self.async_update_thermal_params(
+                zone_id, replace(zone.thermal_for(mode), history=[]), mode
+            )
 
     @callback
     def async_set_preset_temperature(
-        self, zone_id: str, preset: str, temperature: float
+        self, zone_id: str, preset: str, temperature: float, mode: str = HEAT
     ) -> None:
         """Set one persisted preset-to-temperature mapping."""
-        zone = self.zones[zone_id]
-        presets = dict(zone.thermal.preset_temperatures)
-        presets[preset] = float(temperature)
+        params = self.zones[zone_id].thermal_for(mode)
+        presets = {**params.preset_temperatures, preset: float(temperature)}
         self.async_update_thermal_params(
-            zone_id, replace(zone.thermal, preset_temperatures=presets)
+            zone_id, replace(params, preset_temperatures=presets), mode
         )
 
     @callback
-    def async_remove_preset_temperature(self, zone_id: str, preset: str) -> bool:
+    def async_remove_preset_temperature(
+        self, zone_id: str, preset: str, mode: str = HEAT
+    ) -> bool:
         """Remove one persisted preset-to-temperature mapping."""
-        zone = self.zones[zone_id]
-        if preset not in zone.thermal.preset_temperatures:
+        params = self.zones[zone_id].thermal_for(mode)
+        if preset not in params.preset_temperatures:
             return False
-        presets = dict(zone.thermal.preset_temperatures)
+        presets = dict(params.preset_temperatures)
         del presets[preset]
         self.async_update_thermal_params(
-            zone_id, replace(zone.thermal, preset_temperatures=presets)
+            zone_id, replace(params, preset_temperatures=presets), mode
         )
         return True
 
@@ -771,8 +832,9 @@ class ScheduleStorage:
         self.async_schedule_save()
         return ts
 
-    async def async_set_shutdown_time(self, value: str) -> None:
+    async def async_set_shutdown_time(self, value: str, unapplied: list[str]) -> None:
         self.shutdown_time = value
+        self.unapplied_zones = unapplied
         await self.async_save()
 
 

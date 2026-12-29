@@ -19,11 +19,14 @@ from .const import (
     ATTR_SLOT_OVERRIDES,
     ATTR_ZONE_ID,
     ATTR_ZONE_NAME,
+    COOL,
     DOMAIN,
+    HEAT,
     SIGNAL_ZONES_UPDATED,
     WEEKDAYS,
 )
 from .scheduler_engine import ZoneSnapshot
+from .thermostat import supported_modes
 
 if TYPE_CHECKING:
     from .hub import HestiaHub
@@ -74,6 +77,7 @@ class HestiaZoneCoordinator(DataUpdateCoordinator[ZoneSnapshot]):
         """Return the zone as the card sees it."""
         zone = self.hub.store.zones[self.zone_id]
         thermal = self.hub.thermal
+        modes = supported_modes(thermal.climate_state(zone.zone_id))
         return {
             ATTR_ZONE_ID: zone.zone_id,
             ATTR_ZONE_NAME: zone.name,
@@ -89,9 +93,13 @@ class HestiaZoneCoordinator(DataUpdateCoordinator[ZoneSnapshot]):
                 day: {time: marker.to_dict() for time, marker in markers.items()}
                 for day, markers in zone.preheat_markers.items()
             },
-            ATTR_HOLIDAY_TARGET: zone.holiday_target.to_dict(),
+            ATTR_HOLIDAY_TARGET: thermal.holiday_target(zone).to_dict(),
             ATTR_PRESET_TEMPERATURES: thermal.get_preset_cache(zone.zone_id),
             "preset_modes": thermal.preset_modes(zone.zone_id),
+            "can_heat": HEAT in modes,
+            "can_cool": COOL in modes,
+            # Which of a slot's two temperatures counts now.
+            "cooling": thermal.primary_mode(zone.zone_id) == COOL,
             "holiday": self.timer.holiday_state(),
         }
 
@@ -112,12 +120,19 @@ class HestiaZoneCoordinator(DataUpdateCoordinator[ZoneSnapshot]):
         await self._async_apply()
 
     async def async_set_holiday_target(
-        self, *, preset: str | None = None, temperature: float | None = None
+        self,
+        *,
+        preset: str | None = None,
+        temperature: float | None = None,
+        temperature_high: float | None = None,
     ) -> None:
         """Set the zone's Holiday mode target.  Raises ValueError if invalid."""
         self.hub.thermal.validate_preset(self.zone_id, preset)
         self.hub.store.async_set_zone_holiday_target(
-            self.zone_id, preset=preset, temperature=temperature
+            self.zone_id,
+            preset=preset,
+            temperature=temperature,
+            temperature_high=temperature_high,
         )
         await self._async_apply(force_apply=True)
 
@@ -125,4 +140,5 @@ class HestiaZoneCoordinator(DataUpdateCoordinator[ZoneSnapshot]):
         """Let the engine act on an edit, then tell everyone about it."""
         await self.hub.engine.async_reload_zone(self.zone_id, force_apply=force_apply)
         self.async_publish()
+        self.hub.async_check_mqtt()
         await self.hub.mqtt.async_publish_state()

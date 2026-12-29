@@ -1,6 +1,6 @@
 # Hestia Scheduler
 
-A Home Assistant integration for multi-zone heating: a Nest-style weekly schedule, pre-heating that learns how fast each room warms up, and phone notifications that let you cancel a change before it happens, or offer **Holiday mode when nobody has been home for 3 hours**.
+A Home Assistant integration for multi-zone heating: a Nest-style weekly schedule, pre-heating that learns how fast each room warms up, and phone notifications that let you cancel a change before it happens, or offer Holiday mode through a notification when nobody has been home for 3 hours.
 
 ![Hestia Scheduler Card](assets/screenshot.png)
 
@@ -12,9 +12,10 @@ A Home Assistant integration for multi-zone heating: a Nest-style weekly schedul
 - **Weekly card**: every zone's schedule at a glance, edited in place
 - **Learning pre-heat**: starts early enough to be warm on time, allowing for the outside temperature
 - **Cancel or undo**: a notification before chosen changes, and one to restore the previous setting afterwards
-- **Holiday mode**: holds every zone at its own setback, and is warm again when you return
+- **Holiday mode**: holds every zone at its own setback, and is warm again before you return
 - **Forgot to set it?** When everyone has been out for 3 hours, your phone asks when you will be back; your reply turns Holiday mode on
-- **Restart-safe**: applies whatever was missed while Home Assistant was down
+- **Restart-safe**: applies whatever was missed while Home Assistant was down or a thermostat was offline
+- **Heating and cooling**: also for thermostats that cool, or keep the room between two temperatures
 
 It was built for slow emitters (underfloor heating, [ThermaSkirt](https://www.discreteheat.com/thermaskirt/products-and-information/overview.aspx)) and controls heating through `climate` entities. The author uses [HASmartThermostat](https://github.com/ScratMan/HASmartThermostat) PID controllers with Zigbee wall thermostats, but a PID controller is not required.
 
@@ -26,17 +27,20 @@ More detail: [architecture, MQTT and phone notifications](docs/architecture.md) 
 
 You need:
 
-- Home Assistant 2025.4 or newer
-- the **MQTT** integration, connected to a broker (also when everything runs on one server)
-- for each zone, a `climate` entity that heats to a single target temperature, in °C
+- Home Assistant 2025.4 or newer, set to °C
+- a `climate` entity for each zone; see [Thermostats](#thermostats)
+- only for phone notifications or a second server: the **MQTT** integration, connected to a broker
 
+<!-- ha-marketplace:exclude-start -->
 With the built-in **Marketplace** (Home Assistant 2026.11 or newer, formerly HACS):
 
 1. Go to **Settings → Marketplace → Add from link**, enter `https://github.com/davidanderle/hacs-hestia-scheduler` and select **Add**. Custom repositories need a connected GitHub account; the Marketplace asks for it.
 2. Open **Hestia Scheduler** in the list and select **Install**. The setup of your first zone opens.
-3. Add the card: **Settings → Dashboards → menu → Resources → Add resource**, URL `/hestia_scheduler/hestia-schedule-card.js`, type **JavaScript module**. (If the menu has no **Resources**, turn on *Advanced mode* in your user profile.)
 
-Without the Marketplace, copy `custom_components/hestia_scheduler/` into your `custom_components/` folder, restart Home Assistant and continue with step 3.
+Without the Marketplace, copy `custom_components/hestia_scheduler/` into your `custom_components/` folder and restart Home Assistant.
+<!-- ha-marketplace:exclude-end -->
+
+Then add the card: **Settings → Dashboards → menu → Resources → Add resource**, URL `/hestia_scheduler/hestia-schedule-card.js`, type **JavaScript module**. (If the menu has no **Resources**, turn on *Advanced mode* in your user profile.)
 
 ## Zones
 
@@ -52,6 +56,19 @@ Without the Marketplace, copy `custom_components/hestia_scheduler/` into your `c
 
 **Configure** on an entry changes its entities, and renaming the entry renames the zone. Deleting the entry deletes the zone's schedule and learned data. To change a zone ID without losing them, use the [`rename_zone`](#actions) action, then update your own automations and the card options that use the old ID.
 
+## Thermostats
+
+| Thermostat | |
+|---|---|
+| Without presets | Use temperatures in the slots. Holiday mode heats below 12 °C and, if the thermostat can cool, cools above 30 °C, until you set other temperatures on the card |
+| Cooling | In `cool` mode, rooms are pre-cooled just as they are pre-heated in `heat` mode. The cooling rate is learned separately |
+| Heating and cooling | A slot can have a second temperature: heat below the first, cool above it. Without it, the thermostat's upper limit stays where it is |
+| `heat_cool` or `auto` with a single target | Pre-heats but does not pre-cool, because a lower target there is usually a setback |
+
+The scheduler never switches the thermostat's mode.
+
+If a thermostat is offline or does not respond, the change is repeated every minute, and as soon as the thermostat is back, until it succeeds or the next slot replaces it. The Schedule sensor's `applied` attribute is `false` in the meantime. It also stays `false` if the thermostat refuses a target, for example one below its minimum; the reason is in the log.
+
 ## Card
 
 ```yaml
@@ -62,8 +79,8 @@ show_current_temp: true    # optional: room temperature in the tabs
 ```
 
 - **Colours** follow the target temperature, from blue (6 °C) through green to red (25 °C).
-- **Needle**: the current time, with a flame while the zone is heating.
-- **Gradient with a small flame**: a pre-heat of the last seven days, from its actual start to the slot it was for.
+- **Needle**: the current time, with a flame while the zone is heating or a snowflake while it is cooling.
+- **Gradient with a small flame or snowflake**: a pre-heat or pre-cool of the last seven days, from its actual start to the slot it was for.
 - **Bell**: you are notified before this change.
 - **Red icon**: the change was skipped or undone; the icon shows what was kept instead.
 
@@ -77,6 +94,8 @@ A slot lasts until the next one, also past midnight.
 
 ## Notifications
 
+Notifications need the MQTT integration. If a slot has a bell and MQTT is not set up, Home Assistant shows a repair issue. If MQTT is set up but its broker is down, no notification is sent. Either way the change goes ahead on time.
+
 For a slot with a bell, the scheduler publishes an MQTT message a set time before the change (15 minutes by default). An automation turns it into a phone notification:
 
 - **Cancel** skips the change until the next slot.
@@ -88,7 +107,7 @@ The automations are in [docs/architecture.md](docs/architecture.md#server-2-auto
 
 Choose when you will be back at the top of the card and press **Holiday**. Every enabled zone switches to its Holiday target, Away unless you change it at the bottom of the card. **Cancel** resumes the schedule at once.
 
-Heating starts early enough to reach the target at your return, however long that takes. The target is the scheduled slot or the Home preset, whichever is warmer, and is held until the next slot.
+Heating starts early enough to reach the target at your return, however long that takes. The target is the scheduled slot or the Home preset, whichever is warmer (cooler in `cool` mode), and is held until the next slot.
 
 **Reminder when everyone is out.** [This automation](docs/architecture.md#ask-for-holiday-mode-when-nobody-is-home) sends a notification once nobody has been home for 3 hours. Reply with your return, such as `3d`, to turn Holiday mode on, or ignore it to leave the schedule running.
 
@@ -100,10 +119,10 @@ Each zone is a device with five sensors:
 
 | Sensor | State | Main attributes |
 |---|---|---|
-| Schedule | Active preset or temperature, `idle` or `disabled` | `next_preset`, `next_temperature`, `next_time`, `next_transition`, `preheating`, `holiday_active`, `holiday_until`, `holiday_target` |
-| Pre-heat | `preheating`, `scheduled`, `idle` or `disabled` | `target_slot_time`, `resolved_target_temp`, `current_room_temp`, `temp_delta`, `outside_temp`, `adjusted_heat_rate_c_hr`, `lead_minutes`, `preheat_started_at`, `preheat_start_room_temp` |
-| Next pre-heat | Start of the running or next planned pre-heat | `active`, `target_slot_time`, `target_preset`, `target_temperature`, `target_transition`, `lead_minutes`, `holiday_return` |
-| Base heat rate | Learned, °C/h | `history_count`, `last_event_at`, `last_event_completed` |
+| Schedule | Active preset or temperature, `idle` or `disabled` | `applied`, `next_preset`, `next_temperature`, `next_temperature_high`, `next_time`, `next_transition`, `preheating`, `holiday_active`, `holiday_until`, `holiday_target` |
+| Pre-heat | `preheating`, `precooling`, `scheduled`, `idle` or `disabled` | `mode`, `target_slot_time`, `resolved_target_temp`, `current_room_temp`, `temp_delta`, `outside_temp`, `adjusted_heat_rate_c_hr`, `lead_minutes`, `preheat_started_at`, `preheat_start_room_temp` |
+| Next pre-heat | Start of the running or next planned pre-heat | `active`, `mode`, `target_slot_time`, `target_preset`, `target_temperature`, `target_temperature_high`, `target_transition`, `lead_minutes`, `holiday_return` |
+| Base heat rate | Learned, °C/h | `history_count`, `last_event_at`, `last_event_completed`; once learned, `cooling_rate`, `cooling_loss_factor`, `cooling_history_count` |
 | Loss factor | Learned, per °C | |
 
 *Next pre-heat* is `unknown` when none is planned or the room temperature is not known yet.
@@ -121,8 +140,10 @@ All are named `hestia_scheduler.<action>`. **Developer Tools → Actions** descr
 | `set_holiday`, `clear_holiday` | Start or end Holiday mode |
 | `set_zone_holiday_target` | Set a zone's Holiday preset or temperature |
 | `set_thermal_parameters`, `reset_thermal_parameters` | Set the learned values, or return them to the defaults |
-| `clear_heat_history` | Forget the recorded heat-ups but keep the learned values |
+| `clear_heat_history` | Forget the recorded heat-ups and cool-downs but keep the learned values |
 | `set_preset_temperature`, `remove_preset_temperature` | Correct or forget a learned preset temperature |
+
+`set_thermal_parameters` and the two preset actions change the heating values, or the cooling values with `mode: cool`.
 
 ```yaml
 action: hestia_scheduler.set_zone_schedule
@@ -138,6 +159,7 @@ data:
       preempt_lead_minutes: 15   # ... this long before
     - time: "17:00"
       temperature: 20.5
+      temperature_high: 25       # optional: cool above this
 ```
 
 ## Development
